@@ -598,8 +598,8 @@
       },
       "expected_outputs": [
         {
-          "face": "E",
-          "hole_id": "B11",
+          "face": "C",
+          "hole_id": "SEC. P-P",
           "mandatory": true
         }
       ],
@@ -618,8 +618,8 @@
       },
       "expected_outputs": [
         {
-          "face": "C",
-          "hole_id": "SEC. P-P",
+          "face": "E",
+          "hole_id": "B11",
           "mandatory": true
         }
       ],

@@ -64,20 +64,57 @@ class DaliaBugFixTests(unittest.TestCase):
         self.assertIn("Diameter 4", format_hole_for_speech("Ã˜4 (ROUND HOLE)"))
 
     def test_final_dalia_excel_preserves_all_74_rules_including_t4_and_t_centre(self):
-        excel_path = os.path.join(ROOT, "Pictures", "Final dalia_manifold_inspection.xlsx")
+        excel_path = os.path.join(ROOT, "config", "DALIA", "dalia_manifold_inspection.xlsx")
         rules, parsed = rules_from_spreadsheet(excel_path)
         self.assertEqual(parsed.errors, [])
         self.assertEqual(len(rules), 74)
         by_id = {r["rule_id"]: r for r in rules}
         self.assertIn("FACE_B_SEC. T-T CENTRE", by_id)
         self.assertIn("FACE_B_SEC. T4-T4 COUNTER", by_id)
+        # Q5: the passage that lights SEC. P-P is SEC. T-T CENTRE.
+        # The other T4 row lights B11 and keeps the name SEC. T4-T4 COUNTER.
         self.assertEqual(
-            [o["hole_id"] for o in by_id["FACE_B_SEC. T-T CENTRE"]["expected_outputs"]],
-            ["B11"],
+            [(o["face"], o["hole_id"]) for o in by_id["FACE_B_SEC. T-T CENTRE"]["expected_outputs"]],
+            [("C", "SEC. P-P")],
         )
         self.assertEqual(
-            [o["hole_id"] for o in by_id["FACE_B_SEC. T4-T4 COUNTER"]["expected_outputs"]],
-            ["SEC. P-P"],
+            [(o["face"], o["hole_id"]) for o in by_id["FACE_B_SEC. T4-T4 COUNTER"]["expected_outputs"]],
+            [("E", "B11")],
+        )
+        rules_path = os.path.join(ROOT, "config", "DALIA", "connectivity_rules.json")
+        with open(rules_path, encoding="utf-8") as handle:
+            shipped = json.load(handle)
+        shipped_by_id = {r["rule_id"]: r for r in shipped["rules"]}
+        self.assertEqual(
+            [(o["face"], o["hole_id"]) for o in shipped_by_id["FACE_B_SEC. T-T CENTRE"]["expected_outputs"]],
+            [("C", "SEC. P-P")],
+        )
+        self.assertEqual(
+            [(o["face"], o["hole_id"]) for o in shipped_by_id["FACE_B_SEC. T4-T4 COUNTER"]["expected_outputs"]],
+            [("E", "B11")],
+        )
+
+    def test_shop_sheet_t4_row_that_lights_p_p_is_renamed_to_t_centre(self):
+        # The original check sheet still writes both inserts as SEC. T4-T4 COUNTER.
+        csv_text = (
+            "Manual,Insert Rod,View,For Inspection,View\n"
+            ",SEC. T4-T4 COUNTER,B,SEC. P-P,C\n"
+            ",SEC. T4-T4 COUNTER,B,B11,E\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "sheet.csv")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(csv_text)
+            rules, parsed = rules_from_spreadsheet(path)
+        self.assertEqual(parsed.errors, [])
+        by_id = {r["rule_id"]: r for r in rules}
+        self.assertEqual(
+            [(o["face"], o["hole_id"]) for o in by_id["FACE_B_SEC. T-T CENTRE"]["expected_outputs"]],
+            [("C", "SEC. P-P")],
+        )
+        self.assertEqual(
+            [(o["face"], o["hole_id"]) for o in by_id["FACE_B_SEC. T4-T4 COUNTER"]["expected_outputs"]],
+            [("E", "B11")],
         )
 
     def test_laser_detector_rejects_white_glare_and_1px_noise_but_detects_true_green_laser(self):

@@ -265,7 +265,17 @@ def _is_shop_note(hole: str, out_hole: str) -> bool:
 
 
 def _insert_for_passage(insert: str, exit_holes: Sequence[str]) -> str:
-    """Preserve distinct section insert holes (e.g. SEC. T4-T4 COUNTER vs SEC. T-T CENTRE)."""
+    """The T4 row that lights SEC. P-P is SEC. T-T CENTRE, not a second T4.
+
+    The shop sheet labels both passages SEC. T4-T4 COUNTER. The one whose exit
+    is SEC. P-P is a different hole (Q5). The row that lights B11 stays T4.
+    """
+    if (
+        insert == "SEC. T4-T4 COUNTER"
+        and "SEC. P-P" in exit_holes
+        and "B11" not in exit_holes
+    ):
+        return "SEC. T-T CENTRE"
     return insert
 
 
