@@ -217,8 +217,8 @@ def main():
     op_meta = getattr(dashboard, "operator_metadata", {}) or {}
     if hasattr(logger, "set_session_metadata"):
         logger.set_session_metadata(
-            item_code=op_meta.get("item_code", ""),
-            production_number=op_meta.get("production_number", ""),
+            prod_order_number=op_meta.get("prod_order_number", ""),
+            operation_number=op_meta.get("operation_number", ""),
             salary_code=op_meta.get("salary_code", ""),
             manifold=selected_manifold or "",
             mode=inspection_mode or "",
@@ -598,6 +598,11 @@ def main():
                     )
                     dashboard.instruction_panel.countdown_lbl.setText("")
                 voice.announce_completion(passed_n, failed_n)
+                if hasattr(dashboard, "show_inspection_summary"):
+                    QTimer.singleShot(
+                        300,
+                        lambda p=passed_n, f=failed_n: dashboard.show_inspection_summary(p, f),
+                    )
 
             def _arm_step_clock():
                 """Automatic holes get the 60s clock. Manual holes wait for Pass or Fail."""
@@ -1101,4 +1106,5 @@ def main():
 
 
 if __name__ == "__main__":
+    mp.freeze_support()
     main()

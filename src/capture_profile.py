@@ -20,6 +20,11 @@ DEFAULT_PROFILE: Dict[str, Any] = {
     "fps": 5,
     "fourcc": "MJPG",
     "backend": "dshow",
+    "auto_exposure": None,
+    "exposure": None,
+    "gain": None,
+    "auto_wb": None,
+    "wb_temperature": None,
 }
 
 
@@ -52,6 +57,19 @@ def load_capture_profile(config_dir: str) -> Dict[str, Any]:
         data["fps"] = 5
     if data["fps"] > 10:
         data["fps"] = 10
+    # Optional manual radiometry / UVC exposure lock fields (None = driver default)
+    for bool_key in ("auto_exposure", "auto_wb"):
+        val = data.get(bool_key)
+        data[bool_key] = None if val is None else bool(val)
+    for num_key in ("exposure", "gain", "wb_temperature"):
+        val = data.get(num_key)
+        if val is None or val == "":
+            data[num_key] = None
+        else:
+            try:
+                data[num_key] = float(val)
+            except (TypeError, ValueError):
+                data[num_key] = None
     return data
 
 

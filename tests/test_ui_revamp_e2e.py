@@ -1,0 +1,391 @@
+"""Comprehensive end-to-end verification for the revamped PyQt6 UI, backend links,
+Light/Dark theming, all buttons/signals, modals, and ROI placement/movement/rendering.
+"""
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import numpy as np
+from PyQt6.QtCore import QEvent, QPoint, QPointF, Qt
+from PyQt6.QtGui import QKeyEvent, QMouseEvent
+from PyQt6.QtWidgets import QApplication
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SRC = os.path.join(ROOT, "src")
+sys.path.insert(0, SRC)
+
+from camera_worker import CameraWorker  # noqa: E402
+from dashboard import (  # noqa: E402
+    DashboardWindow,
+    InspectionSummaryDialog,
+    ManualCheckDialog,
+    OverrideDialog,
+)
+from logic_engine import LogicEngine  # noqa: E402
+from manifold_setup_ui import AddManifoldDialog, IMPORT_SPREADSHEET  # noqa: E402
+from roi_editor import (  # noqa: E402
+    RoiCanvas,
+    RoiEditorDialog,
+    _load_circles,
+    _save_circles,
+)
+from rule_editor_ui import RuleEditorDialog  # noqa: E402
+from ui_theme import build_stylesheet, get_theme  # noqa: E402
+
+
+class UiRevampEndToEndTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def _make_temp_config(self) -> str:
+        tmp = tempfile.mkdtemp(prefix="manifold_ui_test_")
+        shutil.copytree(os.path.join(ROOT, "config"), os.path.join(tmp, "config"))
+        # Ensure port map exists for setup-complete navigation tests
+        pm = os.path.join(tmp, "config", "camera_port_map.json")
+        if not os.path.isfile(pm):
+            with open(pm, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "entries": [
+                            {"face": face, "usb_index": idx, "port_path": f"PORT_{idx}"}
+                            for idx, face in enumerate("ABCDEF")
+                        ]
+                    },
+                    f,
+                )
+        return tmp
+
+    def test_theme_switching_and_godrej_svg_persistence(self):
+        tmp = self._make_temp_config()
+        try:
+            cdir = os.path.join(tmp, "config")
+            win = DashboardWindow(
+                total_rules=74,
+                cameras=[],
+                project_root=ROOT,
+                config_dir=cdir,
+                cameras_file=os.path.join(cdir, "cameras.json"),
+            )
+            self.assertTrue(win.godrej_logo.has_svg, "Official assets/godrej-logo.svg must load")
+
+            win.apply_theme("dark", persist=True)
+            self.assertEqual(get_theme(), "dark")
+            self.assertEqual(win.btn_theme_dark.property("active"), "true")
+            self.assertEqual(win.btn_theme_light.property("active"), "false")
+
+            with open(os.path.join(cdir, "last_session.json"), encoding="utf-8") as f:
+                saved = json.load(f)
+            self.assertEqual(saved.get("theme"), "dark")
+
+            win.apply_theme("light", persist=True)
+            self.assertEqual(get_theme(), "light")
+            self.assertEqual(win.btn_theme_light.property("active"), "true")
+            win.close()
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_all_pages_buttons_signals_and_stepper_navigation(self):
+        tmp = self._make_temp_config()
+        try:
+            cdir = os.path.join(tmp, "config")
+            win = DashboardWindow(
+                total_rules=74,
+                cameras=[],
+                project_root=ROOT,
+                config_dir=cdir,
+                cameras_file=os.path.join(cdir, "cameras.json"),
+            )
+            win.resize(1360, 820)
+            win.show()
+            self.app.processEvents()
+
+            # Page 0: Mode selection radio rows & Step Bar live update
+            self.assertEqual(win.stacked_widget.currentIndex(), 0)
+            self.assertEqual(win.mode_page._row_seq.property("selected"), "true")
+            win.mode_page._row_manual.clicked.emit()
+            self.assertEqual(win.mode_page._row_manual.property("selected"), "true")
+            self.assertEqual(win._step_btns[1].text(), "2. Rule & Job")
+            win.mode_page._row_seq.clicked.emit()
+            self.assertEqual(win._step_btns[1].text(), "2. Manifold & Job")
+
+            # Open setup now jumps straight to Page 3
+            win.mode_page.btn_redo.click()
+            self.assertEqual(win.stacked_widget.currentIndex(), 3)
+            self.assertEqual(win.prep_page.face_table.rowCount(), 6)
+
+            # Step Bar 1. Mode returns to Page 0
+            win._step_btns[0].click()
+            self.assertEqual(win.stacked_widget.currentIndex(), 0)
+
+            # Page 0 Continue -> Page 1 (Sequential)
+            win.mode_page.chk_redo_setup.setChecked(True)
+            win.mode_page.btn_continue.click()
+            self.assertEqual(win.stacked_widget.currentIndex(), 1)
+            self.assertTrue(win._force_setup)
+
+            # Page 1: Required fields block empty submit & update live log folder preview
+            self.assertFalse(win.manifold_page.validate_operator_metadata(show_dialog=False))
+            self.assertEqual(win.manifold_page.edit_prod_order_no.property("missing"), "true")
+            win.manifold_page.edit_prod_order_no.setText("PO-2026-019")
+            win.manifold_page.edit_operation_no.setText("OP-040")
+            win.manifold_page.edit_salary_code.setText("EMP-1042")
+            self.assertIn("PO-2026-019_OP-040", win.manifold_page.lbl_log_folder.text())
+            self.assertTrue(win.manifold_page.validate_operator_metadata(show_dialog=False))
+            self.assertEqual(win.manifold_page.edit_prod_order_no.property("missing"), "false")
+
+            # Page 1 Back -> Page 0 -> Manual -> Page 2
+            win.manifold_page.sig_back.emit()
+            self.assertEqual(win.stacked_widget.currentIndex(), 0)
+            win.mode_page._row_manual.clicked.emit()
+            win.mode_page.btn_continue.click()
+            self.assertEqual(win.stacked_widget.currentIndex(), 2)
+            self.assertTrue(win.manual_setup_page.lbl_rule_id.text() not in ("", "—"))
+
+            # Page 2 -> Camera & ROI Setup -> Page 3 -> Back -> Page 2
+            win.manual_setup_page.sig_open_camera_setup.emit("DALIA")
+            self.assertEqual(win.stacked_widget.currentIndex(), 3)
+            win._step_btns[1].click()
+            self.assertEqual(win.stacked_widget.currentIndex(), 2)
+
+            # Page 4: Live Dashboard transport, voice, prev/next, Grid 3x2 <-> Focus Active
+            engine = LogicEngine(os.path.join(cdir, "DALIA", "connectivity_rules.json"))
+            seq = engine.build_guided_sequence(set("ABCDEF"))
+            win.load_guided_sequence(seq)
+            win.stacked_widget.setCurrentIndex(4)
+            win.begin_camera_handshake(6)
+            win.report_camera_opening("A", 1, 6)
+            win.finish_camera_handshake()
+            self.assertTrue(win.btn_start.isEnabled())
+
+            events = []
+            win.sig_start.connect(lambda: events.append("start"))
+            win.sig_pause.connect(lambda: events.append("pause"))
+            win.sig_resume.connect(lambda: events.append("resume"))
+            win.sig_stop.connect(lambda: events.append("stop"))
+            win.sig_voice_toggled.connect(lambda on: events.append(f"voice:{on}"))
+            win.sig_prev_step.connect(lambda: events.append("prev"))
+            win.sig_next_step.connect(lambda: events.append("next"))
+
+            win.btn_start.click()
+            self.assertIn("start", events)
+            self.assertTrue(win.btn_stop.isEnabled())
+            self.assertTrue(win.btn_pause.isEnabled())
+
+            win.btn_pause.click()
+            self.assertIn("pause", events)
+            self.assertTrue(win.btn_resume.isEnabled())
+
+            win.btn_resume.click()
+            self.assertIn("resume", events)
+
+            win.btn_voice.click()
+            self.assertIn("voice:False", events)
+            self.assertEqual(win.btn_voice.text(), "Voice: Off")
+
+            win.instruction_panel.btn_next_step.click()
+            win.instruction_panel.btn_prev_step.click()
+            self.assertIn("next", events)
+            self.assertIn("prev", events)
+
+            # Toggle Focus Active <-> Grid 3x2 camera layouts
+            win.set_camera_layout_mode("focus")
+            self.assertEqual(win._camera_layout_mode, "focus")
+            self.assertEqual(win.camera_grid.count(), 6)
+            win.set_camera_layout_mode("grid")
+            self.assertEqual(win._camera_layout_mode, "grid")
+            self.assertEqual(win.camera_grid.count(), 6)
+
+            win.btn_stop.click()
+            self.assertIn("stop", events)
+            self.assertTrue(win.btn_start.isEnabled())
+            win.close()
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_live_modals_manual_override_and_summary(self):
+        # ManualCheckDialog blocks accidental close until Pass/Fail is clicked
+        m_dlg = ManualCheckDialog()
+        m_dlg.set_step({
+            "input_face": "F",
+            "input_hole": "SEC. M1-M1",
+            "expected_outputs": [{"face": "B", "hole_id": "B14"}],
+        })
+        chosen = []
+        m_dlg.sig_result.connect(chosen.append)
+        m_dlg.btn_pass.click()
+        self.assertEqual(chosen, ["PASS"])
+
+        # OverrideDialog selection
+        o_dlg = OverrideDialog(["FACE_A_A1", "FACE_B_B17"])
+        o_dlg.rule_combo.setCurrentIndex(1)
+        o_dlg.radio_fail.setChecked(True)
+        self.assertEqual(o_dlg.get_selection(), ("FACE_B_B17", "FAIL"))
+
+        # InspectionSummaryDialog verdict & next-unit action
+        s_dlg = InspectionSummaryDialog(
+            manifold="DALIA",
+            metadata={"prod_order_number": "PO-1", "operation_number": "OP-2", "salary_code": "SAL-3"},
+            passed_count=73,
+            failed_count=1,
+            duration_s=125.0,
+            records=[{"rule_id": "FACE_B_B17", "result": "FAIL", "missing_outputs": ["C_B18"]}],
+        )
+        s_dlg.btn_next_unit.click()
+        self.assertEqual(s_dlg.chosen_action, InspectionSummaryDialog.ACTION_NEXT_UNIT)
+
+    def test_roi_canvas_placement_bounded_drag_keys_spinboxes_and_rendering(self):
+        tmp = self._make_temp_config()
+        try:
+            canvas = RoiCanvas()
+            canvas.resize(800, 500)
+            frame = np.full((800, 1280, 3), 24, dtype=np.uint8)
+            canvas.set_frame(frame)
+            canvas.show()
+            self.app.processEvents()
+
+            # 1. Place hole by clicking image center
+            canvas.place_name = "A1"
+            rect = canvas._dest_rect()
+            center_pt = QPointF(rect.center())
+            press = QMouseEvent(
+                QEvent.Type.MouseButtonPress,
+                center_pt,
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            canvas.mousePressEvent(press)
+            self.assertEqual(len(canvas.ellipses), 1)
+            self.assertIsNone(canvas.place_name)
+            self.assertEqual(canvas.selected, 0)
+            orig_cx = canvas.ellipses[0]["cx"]
+
+            # 2. Drag ellipse by +40px screen delta
+            canvas.mousePressEvent(press)
+            moved_pt = QPointF(rect.center().x() + 40, rect.center().y() + 20)
+            move = QMouseEvent(
+                QEvent.Type.MouseMove,
+                moved_pt,
+                Qt.MouseButton.NoButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            canvas.mouseMoveEvent(move)
+            release = QMouseEvent(
+                QEvent.Type.MouseButtonRelease,
+                moved_pt,
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            canvas.mouseReleaseEvent(release)
+            self.assertGreater(canvas.ellipses[0]["cx"], orig_cx + 30)
+
+            # 3. Verify clamping when nudging past (0, 0)
+            canvas.ellipses[0]["cx"] = 0.0
+            canvas.ellipses[0]["cy"] = 2.0
+            canvas._nudge_pos(-10.0, -10.0)
+            self.assertEqual(canvas.ellipses[0]["cx"], 0.0)
+            self.assertEqual(canvas.ellipses[0]["cy"], 0.0)
+
+            # 4. Verify keyboard width/height/rotate/nudge
+            w0 = canvas.ellipses[0]["w"]
+            h0 = canvas.ellipses[0]["h"]
+            a0 = canvas.ellipses[0]["angle"]
+            canvas.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Plus, Qt.KeyboardModifier.NoModifier))
+            canvas.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_BracketRight, Qt.KeyboardModifier.NoModifier))
+            canvas.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Right, Qt.KeyboardModifier.NoModifier))
+            self.assertGreater(canvas.ellipses[0]["w"], w0)
+            self.assertGreater(canvas.ellipses[0]["h"], h0)
+            self.assertNotEqual(canvas.ellipses[0]["angle"], a0)
+
+            # 5. Add a second unselected ellipse + render full canvas (exercises both pills + top-edge clamping)
+            canvas.ellipses.append({"name": "TOP_EDGE_HOLE", "cx": 20.0, "cy": 4.0, "w": 25.0, "h": 25.0, "angle": 0.0})
+            pm = canvas.grab()
+            self.assertFalse(pm.isNull())
+
+            # 6. Save & reload round-trip
+            roi_path = os.path.join(tmp, "roi_roundtrip.json")
+            _save_circles(roi_path, canvas.ellipses, 1280, 800)
+            loaded, cw, ch = _load_circles(roi_path)
+            self.assertEqual((cw, ch), (1280, 800))
+            self.assertEqual(len(loaded), 2)
+            self.assertEqual(loaded[0]["name"], "A1")
+            canvas.close()
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_camera_worker_overlay_colors_and_clamping(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            roi_file = os.path.join(tmp, "hole_positions_cam0.json")
+            _save_circles(
+                roi_file,
+                [
+                    {"name": "IDLE_H", "cx": 80, "cy": 12, "w": 16, "h": 16, "angle": 0},
+                    {"name": "IN_H", "cx": 200, "cy": 100, "w": 20, "h": 20, "angle": 0},
+                    {"name": "OUT_H", "cx": 320, "cy": 100, "w": 20, "h": 20, "angle": 0},
+                ],
+                640,
+                400,
+            )
+            worker = CameraWorker(
+                usb_index=0,
+                face="A",
+                config_file=roi_file,
+                result_queue=None,
+                control_event=None,
+                capture_settings={"log_dir": tmp},
+            )
+            worker.load_rois()
+            worker.highlight_inputs = {"IN_H"}
+            worker.highlight_outputs = {"OUT_H"}
+            frame = np.full((400, 640, 3), 20, dtype=np.uint8)
+            out = worker.draw_overlays(
+                frame,
+                [
+                    {"hole_id": "IDLE_H", "laser": False},
+                    {"hole_id": "IN_H", "laser": False},
+                    {"hole_id": "OUT_H", "laser": True},
+                ],
+            )
+            worker.trace.close()
+            self.assertEqual(out.shape, frame.shape)
+            # Idle ROI pixel at right edge (80+16, 12) should be slate gray (~176,182,194), NOT bright red (0,0,255)
+            b, g, r = [int(v) for v in out[12, 96]]
+            self.assertFalse(b < 20 and g < 20 and r > 220, f"Idle ROI must not be alarm red; got BGR={(b, g, r)}")
+
+    def test_calibration_dialogs_rule_editor_and_add_manifold(self):
+        tmp = self._make_temp_config()
+        try:
+            cdir = os.path.join(tmp, "config")
+            # RuleEditorDialog loads DALIA rules & supports add/remove row
+            rdlg = RuleEditorDialog("DALIA", cdir, build_stylesheet("dark"))
+            initial_rows = rdlg.table.rowCount()
+            self.assertGreater(initial_rows, 50)
+            rdlg._add_row({"insert": "TEST_H", "insert_view": "A", "inspection": "TEST_OUT", "exit_view": "B"})
+            self.assertEqual(rdlg.table.rowCount(), initial_rows + 1)
+            rdlg._remove_row()
+            self.assertEqual(rdlg.table.rowCount(), initial_rows)
+            rdlg.close()
+
+            # AddManifoldDialog auto-slugifies & toggles Excel picker
+            adlg = AddManifoldDialog(cdir, ROOT, os.path.join(cdir, "cameras.json"), build_stylesheet("light"))
+            adlg.edit_name.setText("Plant 8 — Line B")
+            self.assertEqual(adlg.edit_folder.text(), "Plant_8_Line_B")
+            idx_xlsx = adlg.combo_template.findData(IMPORT_SPREADSHEET)
+            self.assertGreaterEqual(idx_xlsx, 0)
+            adlg.combo_template.setCurrentIndex(idx_xlsx)
+            self.assertFalse(adlg._xlsx_row_widget.isHidden())
+            adlg.close()
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

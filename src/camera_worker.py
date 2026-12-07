@@ -27,6 +27,14 @@ except ImportError:
     _canonical_hole_key = None
     _normalize_hole_id = None
 
+from radiometry import (
+    DEFAULT_RADIOMETRY_SETTINGS,
+    RoiPatchSpec,
+    apply_capture_props,
+    build_roi_patch_specs,
+    measure_roi_patch,
+)
+
 
 def _hole_key(value: Any) -> str:
     """Match a rule hole to the ring name without caring about case, mojibake, or aliases."""
@@ -113,7 +121,9 @@ def _frame_quality(frame: Optional[np.ndarray]) -> Tuple[str, Dict[str, float]]:
         r = small[:, :, 2].astype(np.int16)
         row_chroma = np.abs(g - r).mean(axis=1)
         stats["chroma_rows"] = float((row_chroma > 45).mean())
-        if stats["val_mean"] < 40.0 and stats["neon"] > 0.025:
+        # Require horizontal chroma striping so legitimate dark short-exposure
+        # frames containing a bright green JD-303 spot are not dropped as garbage.
+        if stats["val_mean"] < 40.0 and stats["neon"] > 0.025 and stats["chroma_rows"] > 0.08:
             return "corrupt_neon_dark", stats
         if stats["neon"] > 0.12 and stats["chroma_rows"] > 0.10:
             return "corrupt_neon", stats
@@ -261,18 +271,20 @@ class CameraWorker:
             int(self.capture_settings.get("roi_calib_width", 640)),
             int(self.capture_settings.get("roi_calib_height", 480)),
         )
-        # Detection settings
-        self.detection_settings = dict(GREEN_LASER_SETTINGS)
+        # Detection settings (merge legacy green-laser keys + radiometry defaults)
+        self.detection_settings = {**DEFAULT_RADIOMETRY_SETTINGS, **GREEN_LASER_SETTINGS}
         # Pre-computed HSV bounds (set once, reuse every frame)
         s = self.detection_settings
-        self._lower_green = np.array([s['hue_min'], s['sat_min'], s['val_min']])
-        self._upper_green = np.array([s['hue_max'], 255, 255])
+        self._lower_green = np.array([s['hue_min'], s['sat_min'], s['val_min']], dtype=np.uint8)
+        self._upper_green = np.array([s['hue_max'], 255, 255], dtype=np.uint8)
         
-        # Pre-computed ROI masks (built after first frame size is known)
+        # Pre-computed tight-bbox ROI specs (built once after first frame size is known)
+        self.roi_specs: Dict[str, RoiPatchSpec] = {}
         self.roi_masks: Dict[str, np.ndarray] = {}
-        self.roi_mask_bools: Dict[str, np.ndarray] = {}  # boolean version
+        self.roi_mask_bools: Dict[str, np.ndarray] = {}  # legacy dict (populated lazily if needed)
         self._masks_built = False
         self._frame_size: Optional[Tuple[int, int]] = None  # (h, w)
+        self._capture_props_report: Dict[str, Any] = {}
         
         # Display frame size (send compressed frames to reduce IPC overhead)
         self.display_size = (
@@ -381,84 +393,65 @@ class CameraWorker:
         return cx, cy, w, h, float(roi.get("angle", 0))
 
     def _build_roi_masks(self, frame_h: int, frame_w: int):
-        """Pre-compute ROI masks once when frame size is known."""
+        """Pre-compute tight-bbox ROI patch specs once when frame size is known."""
         self.roi_masks = {}
         self.roi_mask_bools = {}
         self._frame_size = (frame_h, frame_w)
         self._sync_roi_scale(frame_w, frame_h)
-
-        for roi in self.rois:
-            hole_id = roi['hole_id']
-            cx, cy, roi_w, roi_h, angle = self._scaled_roi(roi)
-            radius = max(roi_w, roi_h)
-
-            mask = np.zeros((frame_h, frame_w), dtype=np.uint8)
-            if roi_w == roi_h:
-                cv2.circle(mask, (cx, cy), radius, 255, -1)
-            else:
-                cv2.ellipse(mask, (cx, cy), (roi_w, roi_h), angle, 0, 360, 255, -1)
-
-            self.roi_masks[hole_id] = mask
-            self.roi_mask_bools[hole_id] = mask > 0
-
+        self.roi_specs = build_roi_patch_specs(
+            self.rois, frame_h, frame_w, scale_fn=self._scaled_roi
+        )
         self._masks_built = True
         self.trace.emit(
-            f"Built {len(self.roi_masks)} ROI masks "
+            f"Built {len(self.roi_specs)} ROI patch specs "
             f"({frame_w}x{frame_h}, scale {self._roi_scale[0]:.2f}x{self._roi_scale[1]:.2f})"
         )
 
     def detect_green_laser_in_roi(self, green_mask, b_ch, g_ch, r_ch, roi):
         """
-        Detect green laser in an ROI using pre-computed mask and pre-split channels.
-        
-        Args:
-            green_mask: Pre-computed HSV green mask for the entire frame
-            b_ch, g_ch, r_ch: Pre-split BGR channels (computed once per frame)
-            roi: ROI dict with hole_id key
+        Legacy per-ROI green-laser detector preserved for direct callers/tests.
+        Evaluates inside the tight precomputed ROI bbox patch.
+
         Returns:
             (detected: bool, confidence: float, pixel_count: int, max_intensity: float)
         """
         hole_id = roi['hole_id']
-        mask = self.roi_masks.get(hole_id)
-        mask_bool = self.roi_mask_bools.get(hole_id)
-        
-        if mask is None or mask_bool is None:
+        spec = self.roi_specs.get(hole_id)
+        if spec is None:
             return False, 0.0, 0, 0.0
-        
-        if not np.any(mask_bool):
+
+        gm_crop = green_mask[spec.y0:spec.y1, spec.x0:spec.x1]
+        if gm_crop.shape != spec.core_mask.shape:
             return False, 0.0, 0, 0.0
-        
+
+        green_px_bool = (gm_crop > 0) & spec.core_mask
+        pixel_count = int(green_px_bool.sum())
+
         settings = self.detection_settings
-        
-        # HSV green pixel count within this ROI
-        green_in_roi = cv2.bitwise_and(green_mask, mask)
-        pixel_count = cv2.countNonZero(green_in_roi)
-
-        pixel_thresh = max(1, int(settings.get('pixel_thresh', 8)))
-        dom_thresh = float(settings.get('dominance_ratio', 1.3))
-
-        # Evaluate RGB green dominance ONLY on the green-masked pixels inside the ROI
-        # so white specular glare or metallic reflections never trigger false positives.
-        green_px_bool = green_in_roi > 0
-        if np.any(green_px_bool):
-            g_val = g_ch[green_px_bool].astype(float)
-            r_val = r_ch[green_px_bool].astype(float)
-            b_val = b_ch[green_px_bool].astype(float)
+        base_thresh = max(1, int(settings.get('pixel_thresh', 8)))
+        if settings.get('scale_aware_gate', True):
+            pixel_thresh = max(
+                base_thresh,
+                int(round(float(settings.get('min_fill_fraction', 0.0025)) * spec.area_px)),
+            )
         else:
-            g_val = np.empty(0, dtype=float)
-            r_val = np.empty(0, dtype=float)
-            b_val = np.empty(0, dtype=float)
+            pixel_thresh = base_thresh
+        dom_thresh = float(settings.get('dominance_ratio', 1.3))
+        bright_thresh = float(settings.get('min_bright_green', 130.0))
 
-        max_green = float(np.max(g_val)) if len(g_val) > 0 else 0.0
-
-        dominance_ratio = 0.0
-        if len(g_val) > 0 and max_green > 0:
+        if pixel_count > 0:
+            g_val = g_ch[spec.y0:spec.y1, spec.x0:spec.x1][green_px_bool].astype(float)
+            r_val = r_ch[spec.y0:spec.y1, spec.x0:spec.x1][green_px_bool].astype(float)
+            b_val = b_ch[spec.y0:spec.y1, spec.x0:spec.x1][green_px_bool].astype(float)
+            max_green = float(np.max(g_val))
             rb_avg = np.maximum(1.0, (r_val + b_val) / 2.0)
-            ratios = g_val / rb_avg
-            dominance_ratio = float(np.max(ratios))
+            dominance_ratio = float(np.max(g_val / rb_avg)) if max_green > 0 else 0.0
+        else:
+            max_green = 0.0
+            dominance_ratio = 0.0
 
         has_enough_green = pixel_count >= pixel_thresh
-        has_bright_green = max_green >= 130
+        has_bright_green = max_green >= bright_thresh
         has_green_dominant = dominance_ratio >= dom_thresh
         detected = has_enough_green and has_bright_green and has_green_dominant
 
@@ -642,6 +635,20 @@ class CameraWorker:
                 self.reconnect_backoff_s = 0.5
                 if self.target_fps > 0:
                     self.cap.set(cv2.CAP_PROP_FPS, float(self.target_fps))
+                # Apply optional UVC exposure/gain/WB locks AFTER warmup so DirectShow/V4L2
+                # filter graphs keep them instead of resetting during negotiation.
+                self._capture_props_report = apply_capture_props(
+                    self.cap,
+                    self.capture_settings,
+                    used_backend_name or backend_name,
+                )
+                if self._capture_props_report.get("requested"):
+                    self.trace.emit(
+                        f"UVC props applied={self._capture_props_report.get('applied')} "
+                        f"req={self._capture_props_report.get('requested')} "
+                        f"readback={self._capture_props_report.get('readback')} "
+                        f"warn={self._capture_props_report.get('warnings')}"
+                    )
                 actual_w = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
                 actual_h = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
                 actual_fps = self.cap.get(cv2.CAP_PROP_FPS)
@@ -704,40 +711,37 @@ class CameraWorker:
             self._gave_up = False
         return success
     
-    def process_frame(self, frame: np.ndarray) -> Dict[str, Any]:
+    def process_frame(self, frame: np.ndarray, is_held_frame: bool = False) -> Dict[str, Any]:
         """
-        Process a single frame and detect lasers in all ROIs.
-        Uses HSV color-based green laser detection.
-        
-        Optimizations:
-        - Pre-computed ROI masks (built once on first frame)
-        - Batch HSV conversion and channel splitting (once per frame)
-        - Pre-computed HSV bounds
+        Process a single frame, detect lasers in all ROIs, and compute
+        LUT-linearized radiometric + halo telemetry inside tight ROI patches.
         
         Returns:
-            Detection result dict matching PRD contract
+            Detection result dict matching PRD contract + additive 'telemetry'
+            and 'is_held_frame' keys.
         """
         timestamp = datetime.now()
         h, w = frame.shape[:2]
         
-        # Build ROI masks on first frame (or if frame size changes)
+        # Build tight-bbox ROI patch specs on first frame (or if frame size changes)
         if not self._masks_built or self._frame_size != (h, w):
             self._build_roi_masks(h, w)
-        
-        # --- Batch operations: computed ONCE per frame, not per ROI ---
-        hsv_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-        green_mask = cv2.inRange(hsv_frame, self._lower_green, self._upper_green)
-        b_ch, g_ch, r_ch = cv2.split(frame)
         
         detections = []
         
         for roi in self.rois:
             hole_id = roi['hole_id']
-            
-            # Detect using pre-split channels and pre-computed masks
-            detected, confidence, pixels, intensity = self.detect_green_laser_in_roi(
-                green_mask, b_ch, g_ch, r_ch, roi
-            )
+            spec = self.roi_specs.get(hole_id)
+            if spec is not None:
+                detected, confidence, pixels, intensity, telemetry = measure_roi_patch(
+                    frame,
+                    spec,
+                    self.detection_settings,
+                    self._lower_green,
+                    self._upper_green,
+                )
+            else:
+                detected, confidence, pixels, intensity, telemetry = False, 0.0, 0, 0.0, {}
             
             # Update detection history for temporal stability
             history = self.detection_history.get(hole_id, [])
@@ -758,7 +762,8 @@ class CameraWorker:
                 'confidence': confidence,
                 'stable_frames': stable_frames,
                 'intensity': intensity,
-                'pixels': pixels
+                'pixels': pixels,
+                'telemetry': telemetry,
             })
         
         # Build output contract
@@ -768,6 +773,7 @@ class CameraWorker:
             'usb_index': self.usb_index,
             'timestamp': timestamp.isoformat(),
             'timestamp_epoch': timestamp.timestamp(),
+            'is_held_frame': bool(is_held_frame),
             'detections': detections,
             'health': {
                 'connected': self.is_connected,
@@ -799,17 +805,26 @@ class CameraWorker:
             light_seen = bool(det and det.get("laser"))
 
             # Every saved hole stays visible in red. The current step overrides
-            # that: cyan is the insert, yellow is the light-out, green is the laser.
+            # High-contrast industrial overlay colors (BGR):
+            # Green = laser detected, Cyan-Blue = active insert, Amber = expected output, Cool Slate = idle.
             if light_seen:
-                color = (0, 255, 0)
+                color = (95, 235, 80)
             elif is_input:
-                color = (255, 255, 0)
+                color = (255, 200, 0)
             elif is_output:
-                color = (0, 255, 255)
+                color = (35, 205, 255)
             else:
-                color = (0, 0, 255)
+                color = (176, 182, 194)
 
-            thickness = 4 if (light_seen or is_input or is_output) else 2
+            is_active = bool(light_seen or is_input or is_output)
+            thickness = 3 if is_active else 1
+
+            # Draw subtle dark outer halo on active ROIs so edges stay readable over bright metal glare
+            if is_active:
+                if w == h:
+                    cv2.circle(display, (cx, cy), w, (18, 20, 24), thickness + 2)
+                else:
+                    cv2.ellipse(display, (cx, cy), (w, h), angle, 0, 360, (18, 20, 24), thickness + 2)
 
             if w == h:
                 cv2.circle(display, (cx, cy), w, color, thickness)
@@ -825,19 +840,41 @@ class CameraWorker:
             label = f"{prefix}{hole_id}"
             if det and det.get("laser"):
                 label += " OK"
-            cv2.putText(display, _cv2_safe_text(label), (cx - 20, cy - max(w, h) - 5),
-                       cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
+            safe_lbl = _cv2_safe_text(label)
+            font_scale = 0.52 if is_active else 0.44
+            font_thick = 1
+            (tw, th), baseline = cv2.getTextSize(safe_lbl, cv2.FONT_HERSHEY_SIMPLEX, font_scale, font_thick)
+            h_frame, w_frame = display.shape[:2]
+            tx = max(4, min(cx - tw // 2, w_frame - tw - 6))
+            ty = cy - max(w, h) - 8
+            if ty - th < 4:
+                ty = min(h_frame - 26, cy + max(w, h) + th + 8)
+            if is_active:
+                cv2.rectangle(display, (tx - 4, ty - th - 3), (tx + tw + 4, ty + baseline + 2), (18, 20, 26), -1)
+                cv2.rectangle(display, (tx - 4, ty - th - 3), (tx + tw + 4, ty + baseline + 2), color, 1)
+                cv2.putText(display, safe_lbl, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, font_scale, (255, 255, 255), font_thick, cv2.LINE_AA)
+            else:
+                cv2.putText(display, safe_lbl, (tx + 1, ty + 1), cv2.FONT_HERSHEY_SIMPLEX, font_scale, (15, 18, 22), font_thick, cv2.LINE_AA)
+                cv2.putText(display, safe_lbl, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, font_scale, color, font_thick, cv2.LINE_AA)
         
-        # Draw target indicator banner if this camera has the active target
-        h_frame = display.shape[0]
+        # Draw target indicator banner with dark backdrop if this camera has the active target
+        h_frame, w_frame = display.shape[:2]
+        banner_text = None
+        banner_color = None
         if self.highlight_inputs or self.target_hole_id:
             shown = ", ".join(sorted(self.highlight_inputs)) or str(self.target_hole_id)
-            cv2.putText(display, _cv2_safe_text(f"INSERT: {shown}"), (10, h_frame - 15),
-                       cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 0), 2)
+            banner_text = _cv2_safe_text(f"INSERT: {shown}")
+            banner_color = (255, 200, 0)
         elif self.highlight_outputs:
             shown = ", ".join(sorted(self.highlight_outputs))
-            cv2.putText(display, _cv2_safe_text(f"LOOK: {shown}"), (10, h_frame - 15),
-                       cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
+            banner_text = _cv2_safe_text(f"LOOK: {shown}")
+            banner_color = (35, 205, 255)
+        if banner_text and banner_color:
+            (bw, bh), bbase = cv2.getTextSize(banner_text, cv2.FONT_HERSHEY_SIMPLEX, 0.56, 2)
+            bx, by = 10, h_frame - 12
+            cv2.rectangle(display, (bx - 6, by - bh - 5), (min(w_frame - 4, bx + bw + 8), by + bbase + 4), (18, 20, 26), -1)
+            cv2.rectangle(display, (bx - 6, by - bh - 5), (min(w_frame - 4, bx + bw + 8), by + bbase + 4), banner_color, 1)
+            cv2.putText(display, banner_text, (bx, by), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (255, 255, 255), 1, cv2.LINE_AA)
         
         return display
     
@@ -956,6 +993,7 @@ class CameraWorker:
 
             # Short hold on neon USB garbage, then force a refresh so tiles cannot
             # freeze on last-good for minutes.
+            is_held_frame = False
             live_bad = last_quality != "ok"
             if live_bad:
                 corrupt_streak += 1
@@ -968,6 +1006,7 @@ class CameraWorker:
                         )
                     if now - hold_since < 1.5:
                         frame = self._last_good
+                        is_held_frame = True
                         self.trace.bump("hold_frames")
                     else:
                         self.trace.emit(
@@ -1028,7 +1067,7 @@ class CameraWorker:
                     self._handle_command(cmd)
 
             t_proc = time.time()
-            result = self.process_frame(frame)
+            result = self.process_frame(frame, is_held_frame=is_held_frame)
             proc_ms = (time.time() - t_proc) * 1000.0
             if proc_ms > 80:
                 self.trace.maybe("slow_proc", f"process_frame slow {proc_ms:.0f}ms", first=3, every=20)
@@ -1124,6 +1163,31 @@ class CameraWorker:
                 "count": len(self.rois),
             })
             self.trace.emit(f"command reload_rois ok={ok} n={len(self.rois)}")
+            return
+        if action == "set_capture_props":
+            props = cmd.get("props") if isinstance(cmd.get("props"), dict) else {
+                k: cmd.get(k)
+                for k in ("auto_exposure", "exposure", "gain", "auto_wb", "wb_temperature")
+                if k in cmd
+            }
+            for k, v in props.items():
+                self.capture_settings[k] = v
+            report = apply_capture_props(
+                self.cap,
+                props,
+                getattr(self, "_used_backend_name", self.capture_settings.get("backend", "auto")),
+            )
+            self._capture_props_report = report
+            self._send_worker_event({
+                "action": "set_capture_props",
+                "face": self.face,
+                "ok": bool(report.get("applied")),
+                "report": report,
+            })
+            self.trace.emit(
+                f"command set_capture_props applied={report.get('applied')} "
+                f"readback={report.get('readback')} warn={report.get('warnings')}"
+            )
             return
         self.trace.emit(f"command ignored action={action!r}")
 

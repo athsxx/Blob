@@ -27,8 +27,8 @@ COLUMNS = [
     "Day",
     "Time",
     "Session",
-    "ItemCode",
-    "ProductionNumber",
+    "ProdOrderNumber",
+    "OperationNumber",
     "SalaryCode",
     "Manifold",
     "Mode",
@@ -154,8 +154,8 @@ class InspectionLogTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as log_dir:
             s1 = _open_logger(log_dir)
             s1.set_session_metadata(
-                item_code="IC-9001",
-                production_number="PN-2026-077",
+                prod_order_number="PO-9001",
+                operation_number="OP-040",
                 salary_code="SAL-442",
                 manifold="DALIA",
                 mode="sequential",
@@ -172,8 +172,8 @@ class InspectionLogTests(unittest.TestCase):
 
             s2 = _open_logger(log_dir)
             s2.set_session_metadata(
-                item_code="IC-9002",
-                production_number="PN-2026-078",
+                prod_order_number="PO-9002",
+                operation_number="OP-050",
                 salary_code="SAL-518",
                 manifold="DALIA",
                 mode="custom",
@@ -197,8 +197,8 @@ class InspectionLogTests(unittest.TestCase):
 
             with open(s1.session_meta_path, encoding="utf-8") as f:
                 meta1 = json.load(f)
-            self.assertEqual(meta1["item_code"], "IC-9001")
-            self.assertEqual(meta1["production_number"], "PN-2026-077")
+            self.assertEqual(meta1["prod_order_number"], "PO-9001")
+            self.assertEqual(meta1["operation_number"], "OP-040")
             self.assertEqual(meta1["salary_code"], "SAL-442")
             self.assertEqual(meta1["pass_count"], 1)
             self.assertEqual(meta1["fail_count"], 0)
@@ -207,8 +207,8 @@ class InspectionLogTests(unittest.TestCase):
             with open(s1.session_csv_path, newline="", encoding="utf-8") as f:
                 s1_rows = list(csv.DictReader(f))
             self.assertEqual(len(s1_rows), 2)
-            self.assertEqual(s1_rows[1]["ItemCode"], "IC-9001")
-            self.assertEqual(s1_rows[1]["ProductionNumber"], "PN-2026-077")
+            self.assertEqual(s1_rows[1]["ProdOrderNumber"], "PO-9001")
+            self.assertEqual(s1_rows[1]["OperationNumber"], "OP-040")
             self.assertEqual(s1_rows[1]["SalaryCode"], "SAL-442")
             self.assertEqual(s1_rows[1]["Manifold"], "DALIA")
             self.assertEqual(s1_rows[1]["Mode"], "sequential")
@@ -216,8 +216,8 @@ class InspectionLogTests(unittest.TestCase):
             with open(s2.session_csv_path, newline="", encoding="utf-8") as f:
                 s2_rows = list(csv.DictReader(f))
             self.assertEqual(len(s2_rows), 2)
-            self.assertEqual(s2_rows[1]["ItemCode"], "IC-9002")
-            self.assertEqual(s2_rows[1]["ProductionNumber"], "PN-2026-078")
+            self.assertEqual(s2_rows[1]["ProdOrderNumber"], "PO-9002")
+            self.assertEqual(s2_rows[1]["OperationNumber"], "OP-050")
             self.assertEqual(s2_rows[1]["SalaryCode"], "SAL-518")
 
 

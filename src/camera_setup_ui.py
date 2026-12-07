@@ -26,6 +26,7 @@ from PyQt6.QtGui import QImage, QPixmap
 
 from config_loader import face_roi_basename, manifold_data_subdirectory
 from session_overlay import SessionBusyOverlay
+from ui_theme import build_stylesheet, get_theme, theme_tokens
 
 
 class _FaceAssignScanThread(QThread):
@@ -98,8 +99,7 @@ class FaceAssignWizardDialog(QDialog):
 
         self.setWindowTitle("Assign camera faces")
         self.resize(980, 640)
-        if stylesheet:
-            self.setStyleSheet(stylesheet)
+        self.setStyleSheet(stylesheet or build_stylesheet(get_theme()))
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 16, 16, 16)
@@ -217,13 +217,19 @@ class FaceAssignWizardDialog(QDialog):
                 continue
 
     def _add_camera_tile(self, i: int, cam: Dict[str, Any], valid_faces: List[str]) -> None:
+        c = theme_tokens()
         tile = QWidget()
+        tile.setObjectName("subPanel")
         tl = QVBoxLayout(tile)
-        tl.setContentsMargins(8, 8, 8, 8)
+        tl.setContentsMargins(10, 10, 10, 10)
         tl.setSpacing(8)
         img = QLabel()
         img.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        img.setStyleSheet("background-color: #f3f1ea; border: 1px solid #d8d3c8; border-radius: 4px;")
+        img.setMinimumHeight(140)
+        img.setStyleSheet(
+            f"background-color: {c['camera_bg']}; color: #9DA3AE; "
+            f"border: 1px solid {c['border']}; border-radius: 4px;"
+        )
         pix = _bgr_to_pixmap(cam.get("frame"))
         if pix.isNull():
             img.setText(f"USB {cam.get('index', '?')}\nNo picture")

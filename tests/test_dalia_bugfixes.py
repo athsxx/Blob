@@ -24,7 +24,6 @@ sys.path.insert(0, SRC)
 from camera_worker import CameraWorker, _hole_key  # noqa: E402
 from connectivity_rules_io import (  # noqa: E402
     canonical_hole_key,
-    normalize_hole_id,
     rules_from_spreadsheet,
 )
 from logic_engine import LogicEngine  # noqa: E402
@@ -229,20 +228,27 @@ class DaliaBugFixTests(unittest.TestCase):
         self.assertEqual(len(seen_rules), 74, "All 74 rules (including compound faces) must be selectable")
         self.assertTrue(hasattr(page, "btn_add_manifold"))
 
-        # Verify Header Manifold & Mode badges update including Item/Prod/Salary metadata
+        # Verify required operator metadata validation blocks empty submission
         win._on_mode_selected("sequential")
-        win.manifold_page.edit_item_code.setText("IC-100")
-        win.manifold_page.edit_prod_no.setText("PN-200")
+        self.assertFalse(win.manifold_page.validate_operator_metadata(show_dialog=False))
+        self.assertTrue(win.manifold_page.meta_error_lbl.isVisible())
+        self.assertFalse(win.manual_setup_page.validate_operator_metadata(show_dialog=False))
+
+        # Verify Header Manifold & Mode badges update including Prod Order / Operation / Salary metadata
+        win.manifold_page.edit_prod_order_no.setText("PO-100")
+        win.manifold_page.edit_operation_no.setText("OP-020")
         win.manifold_page.edit_salary_code.setText("SAL-300")
+        self.assertTrue(win.manifold_page.validate_operator_metadata(show_dialog=False))
+        self.assertFalse(win.manifold_page.meta_error_lbl.isVisible())
         win._on_manifold_selected("DALIA")
         self.assertIn("DALIA", win.header_manifold_badge.text())
-        self.assertIn("ITEM: IC-100", win.header_manifold_badge.text())
-        self.assertIn("PROD: PN-200", win.header_manifold_badge.text())
-        self.assertIn("OP: SAL-300", win.header_manifold_badge.text())
+        self.assertIn("PROD ORDER: PO-100", win.header_manifold_badge.text())
+        self.assertIn("OP NO: OP-020", win.header_manifold_badge.text())
+        self.assertIn("SALARY: SAL-300", win.header_manifold_badge.text())
         self.assertIn("SEQUENTIAL", win.header_mode_badge.text())
         self.assertEqual(
             win.operator_metadata,
-            {"item_code": "IC-100", "production_number": "PN-200", "salary_code": "SAL-300"},
+            {"prod_order_number": "PO-100", "operation_number": "OP-020", "salary_code": "SAL-300"},
         )
 
         # Verify Camera Setup Readiness summary card populates

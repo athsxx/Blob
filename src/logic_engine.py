@@ -15,11 +15,16 @@ import time
 import json
 import os
 from dataclasses import dataclass, field, asdict
-from typing import Dict, List, Optional, Set, Any
+from typing import Dict, List, Optional, Set, Any, Tuple
 from datetime import datetime
 from enum import Enum
 import re
 import unicodedata
+
+from burr_baseline import (
+    compute_session_power_scale,
+    evaluate_rule_burr,
+)
 
 # Single-face letters used in state keys (Face_HoleID)
 VALID_FACES = frozenset("ABCDEF")
@@ -85,6 +90,7 @@ def parse_face_to_faces(face: str) -> List[str]:
 class InspectionResult(Enum):
     """Possible inspection outcomes."""
     PASS = "PASS"
+    WARN = "WARN"
     FAIL = "FAIL"
     PENDING = "PENDING"
     ERROR = "ERROR"
@@ -108,6 +114,10 @@ class RuleEvaluationResult:
     missing_outputs: List[str]
     evaluation_time_ms: float
     timestamp: str
+    decision_source: str = "camera"
+    burr_score: Optional[float] = None
+    burr_reason: str = ""
+    output_metrics: Optional[Dict[str, Any]] = None
     
     def to_dict(self) -> Dict[str, Any]:
         result = asdict(self)
@@ -134,6 +144,7 @@ class RuleTracker:
     grace_period_s: float = 0.85         # tolerate brief detection dropouts at 5 fps
     decision: Optional[InspectionResult] = None
     _last_seen_active: float = 0.0       # last time input was detected
+    telemetry_samples: Dict[str, List[Dict[str, Any]]] = field(default_factory=dict)
     
     def start_monitoring(self):
         """Transition from IDLE to MONITORING."""
@@ -141,6 +152,11 @@ class RuleTracker:
         self.monitoring_start = time.time()
         self._last_seen_active = time.time()
         self.decision = None
+        self.telemetry_samples.clear()
+    
+    def record_sample(self, output_key: str, sample: Dict[str, Any]):
+        """Buffer one fresh per-output telemetry sample during MONITORING."""
+        self.telemetry_samples.setdefault(output_key, []).append(sample)
     
     def touch(self):
         """Mark input as still active (update last-seen time)."""
@@ -161,6 +177,7 @@ class RuleTracker:
         self.monitoring_start = 0.0
         self._last_seen_active = 0.0
         self.decision = None
+        self.telemetry_samples.clear()
     
     def elapsed_s(self) -> float:
         """Seconds elapsed since monitoring started."""
@@ -183,6 +200,9 @@ class GlobalState:
     
     # Confidence values: "Face_HoleID" -> confidence (0.0-1.0)
     confidences: Dict[str, float] = field(default_factory=dict)
+
+    # Latest radiometric telemetry per ROI: "Face_HoleID" -> telemetry dict
+    roi_telemetry: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     
     # Camera health: "CAM_X" -> {"connected": bool, "fps": float}
     camera_health: Dict[str, Dict] = field(default_factory=dict)
@@ -232,11 +252,23 @@ class GlobalState:
             self.roi_states[canon_key] = is_detected
             self.confidences[roi_key] = confidence
             self.confidences[canon_key] = confidence
+            tel = det.get('telemetry')
+            if isinstance(tel, dict) and tel:
+                self.roi_telemetry[roi_key] = tel
+                self.roi_telemetry[canon_key] = tel
             
             # If detected, mark as completed (for sequence)
             if is_detected:
                 self.completed_targets.add(roi_key)
                 self.completed_targets.add(canon_key)
+    
+    def get_roi_telemetry(self, face: str, hole_id: str) -> Optional[Dict[str, Any]]:
+        """Get the latest radiometric telemetry dict for a hole (exact or canonical match)."""
+        key = f"{face}_{hole_id}"
+        if key in self.roi_telemetry:
+            return self.roi_telemetry[key]
+        canon_key = f"{face}_{_engine_hole_key(hole_id)}"
+        return self.roi_telemetry.get(canon_key)
     
     def get_detected_holes(self) -> Set[str]:
         """Get all currently detected hole IDs."""
@@ -272,11 +304,13 @@ class LogicEngine:
     """
     
     def __init__(self, rules_file: str = "connectivity_rules.json",
-                 stable_window_s: float = DEFAULT_STABLE_WINDOW_S):
+                 stable_window_s: float = DEFAULT_STABLE_WINDOW_S,
+                 burr_baseline: Optional[Dict[str, Any]] = None):
         """
         Args:
             rules_file: Path to connectivity rules JSON
             stable_window_s: Seconds of sustained detection before deciding
+            burr_baseline: Optional golden burr baseline dict (`burr_baseline.json`)
         """
         self.rules: List[Dict] = []
         self.rules_by_input: Dict[str, List[Dict]] = {}  # "Face_HoleID" -> rules
@@ -284,6 +318,13 @@ class LogicEngine:
         self.active_rule: Optional[str] = None
         self.evaluation_history: List[RuleEvaluationResult] = []
         self.stable_window_s = stable_window_s
+        
+        # Burr-detection golden baseline & session power reference state
+        self.burr_baseline: Optional[Dict[str, Any]] = burr_baseline
+        self.session_power_scale: float = 1.0
+        self.session_power_status: str = "uncalibrated"
+        self._last_packet_face: str = ""
+        self._last_packet_held: bool = False
         
         # System control state
         self._running = False
@@ -451,6 +492,8 @@ class LogicEngine:
         # Always update camera state (keeps feeds live even when paused)
         if not isinstance(camera_result, dict):
             return []
+        self._last_packet_face = str(camera_result.get("face", "")).strip().upper()
+        self._last_packet_held = bool(camera_result.get("is_held_frame", False))
         self.global_state.update_from_detection(camera_result)
 
         # Don't evaluate rules if stopped or paused
@@ -529,25 +572,58 @@ class LogicEngine:
         # Signal is valid if outputs are detected. Input state is ignored.
         signal_valid = outputs_valid
 
+        def _buffer_face_telemetry() -> None:
+            """Record one sample for outputs belonging to the face that just arrived."""
+            if self._last_packet_held or not self._last_packet_face:
+                return
+            for output in rule.get("expected_outputs", []):
+                out_face = output.get("face", "")
+                out_hole = output.get("hole_id", "")
+                cands = parse_face_to_faces(out_face)
+                if self._last_packet_face not in cands:
+                    continue
+                tel = self.global_state.get_roi_telemetry(self._last_packet_face, out_hole)
+                if tel:
+                    out_key = f"{out_face}_{out_hole}"
+                    tracker.record_sample(
+                        out_key,
+                        {"t": now, "is_held_frame": False, **tel},
+                    )
+
         if tracker.state == RuleState.IDLE:
             if signal_valid:
                 # Start monitoring only when valid signal is detected
                 tracker.start_monitoring()
+                _buffer_face_telemetry()
                 print(f"[LogicEngine GUIDED] ▶ {self._active_rule_id}: Signal OK -> MONITORING")
 
         elif tracker.state == RuleState.MONITORING:
             if signal_valid:
                 tracker.touch()
+                _buffer_face_telemetry()
                 elapsed = now - tracker.monitoring_start
                 
                 # Check if stable duration met
                 if elapsed >= tracker.stable_window_s:
-                    decision = InspectionResult.PASS
+                    assessment = evaluate_rule_burr(
+                        self._active_rule_id,
+                        tracker.telemetry_samples,
+                        self.burr_baseline,
+                        session_power_scale=self.session_power_scale,
+                    )
+                    if assessment.graded and assessment.is_suspect:
+                        decision = InspectionResult.WARN
+                        decision_source = "camera_burr_check"
+                    else:
+                        decision = InspectionResult.PASS
+                        decision_source = "camera_burr_check" if assessment.graded else "camera"
+
                     tracker.decide(decision)
 
                     print(f"[LogicEngine GUIDED] ✓ {self._active_rule_id}: "
                           f"DECIDED ({decision.value}) after {elapsed:.1f}s | "
-                          f"detected={detected_keys} missing={missing_keys}")
+                          f"detected={detected_keys} missing={missing_keys}"
+                          + (f" | burr={assessment.burr_score} ({assessment.reason})" if assessment.graded else ""))
 
                     result = RuleEvaluationResult(
                         rule_id=self._active_rule_id,
@@ -557,7 +633,11 @@ class LogicEngine:
                         detected_outputs=detected_keys,
                         missing_outputs=missing_keys,
                         evaluation_time_ms=round(elapsed * 1000, 1),
-                        timestamp=datetime.now().isoformat()
+                        timestamp=datetime.now().isoformat(),
+                        decision_source=decision_source,
+                        burr_score=assessment.burr_score,
+                        burr_reason=assessment.reason,
+                        output_metrics=assessment.output_metrics or None,
                     )
 
                     self.evaluation_history.append(result)
@@ -915,6 +995,7 @@ class LogicEngine:
         # Clear stale ROI detections from previous step so lingering detections cannot carry over
         self.global_state.roi_states.clear()
         self.global_state.detection_times.clear()
+        self.global_state.roi_telemetry.clear()
 
         print(f"[LogicEngine] Guided step set to {step_index + 1}/{len(self._guided_sequence)}: "
               f"{step['input_face']}_{step['input_hole']} → rule {new_rule_id}")
@@ -1055,6 +1136,105 @@ class LogicEngine:
     def get_all_rule_ids(self) -> List[str]:
         """Get all rule IDs for the override dropdown."""
         return [rid for r in self.rules if (rid := r.get("rule_id"))]
+
+    # ── Burr Baseline, Session Power Ref & Borescope Resolution ──
+
+    def set_burr_baseline(self, baseline: Optional[Dict[str, Any]]) -> None:
+        """Attach or clear a per-manifold golden burr baseline dict."""
+        self.burr_baseline = baseline
+        self.session_power_scale = 1.0
+        self.session_power_status = "baseline_loaded" if baseline else "uncalibrated"
+
+    def apply_session_power_reference(self, observed_ref_flux: float) -> Tuple[float, bool, str]:
+        """
+        Normalize JD-303 thermal/18650 power drift for this session using a
+        2-second check on the configured reference bore.
+        """
+        scale, is_valid, msg = compute_session_power_scale(self.burr_baseline, observed_ref_flux)
+        self.session_power_scale = scale
+        self.session_power_status = msg
+        return scale, is_valid, msg
+
+    def resolve_warning(
+        self,
+        rule_id: str,
+        disposition: str,
+        note: str = "",
+    ) -> Optional[RuleEvaluationResult]:
+        """
+        Resolve a WARN (suspect burr) rule after operator borescope inspection.
+
+        Args:
+            rule_id: Rule ID being resolved.
+            disposition: "PASS" (borescope clear) or "FAIL" (burr confirmed).
+            note: Optional operator/borescope note.
+        """
+        disp = str(disposition or "").strip().upper()
+        if not rule_id or disp not in ("PASS", "FAIL"):
+            return None
+
+        rule_dict = self.rule_by_id.get(rule_id)
+        input_hole = ""
+        expected_keys: List[str] = []
+        if rule_dict:
+            in_face = rule_dict.get("input", {}).get("face", "")
+            in_h = rule_dict.get("input", {}).get("hole_id", "")
+            input_hole = f"{in_face}_{in_h}"
+            for out in rule_dict.get("expected_outputs", []):
+                expected_keys.append(f"{out.get('face', '')}_{out.get('hole_id', '')}")
+
+        # Carry forward prior WARN's score & telemetry for auditability
+        prior_score: Optional[float] = None
+        prior_metrics: Optional[Dict[str, Any]] = None
+        prior_reason = ""
+        for prev in reversed(self.evaluation_history):
+            if prev.rule_id == rule_id and prev.result == InspectionResult.WARN:
+                prior_score = prev.burr_score
+                prior_metrics = prev.output_metrics
+                prior_reason = prev.burr_reason
+                break
+
+        reason_parts = [p for p in (note.strip(), prior_reason) if p]
+        final_enum = InspectionResult.PASS if disp == "PASS" else InspectionResult.FAIL
+        eval_result = RuleEvaluationResult(
+            rule_id=rule_id,
+            result=final_enum,
+            input_hole=input_hole,
+            expected_outputs=expected_keys,
+            detected_outputs=expected_keys if disp == "PASS" else [],
+            missing_outputs=[] if disp == "PASS" else expected_keys,
+            evaluation_time_ms=0.0,
+            timestamp=datetime.now().isoformat(),
+            decision_source="borescope_confirm",
+            burr_score=prior_score,
+            burr_reason=" | ".join(reason_parts),
+            output_metrics=prior_metrics,
+        )
+
+        tracker = self._rule_trackers.get(rule_id)
+        if tracker:
+            tracker.decide(final_enum)
+
+        self.evaluation_history.append(eval_result)
+        print(f"[LogicEngine] Borescope resolved WARN {rule_id} → {disp} ({note or 'no note'})")
+        return eval_result
+
+    def retest_active_rule(self) -> bool:
+        """
+        Reset the active guided rule tracker back to IDLE so the operator can
+        re-aim the laser and run a fresh 2s dwell (e.g. after a WARN).
+        """
+        if not self._active_rule_id:
+            return False
+        tracker = self._rule_trackers.get(self._active_rule_id)
+        if not tracker:
+            return False
+        tracker.reset()
+        self.global_state.roi_states.clear()
+        self.global_state.detection_times.clear()
+        self.global_state.roi_telemetry.clear()
+        print(f"[LogicEngine] Re-test requested for {self._active_rule_id} -> IDLE")
+        return True
 
 
 # --- TESTING ---

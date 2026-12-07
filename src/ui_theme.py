@@ -1,0 +1,923 @@
+"""
+Enterprise Light & Dark Theme System, Vector Icon Library, Godrej SVG Logo,
+and Isometric 6-Face Optical Cell Face Map for PyQt6.
+
+Matches the locked visual specification in layout.md:
+- Matte Visual Studio / Zeiss / .NET neutral surfaces with 1px hairline splitters
+- Official Godrej SVG logo (assets/godrej-logo.svg)
+- Restrained Godrej Purple selection & primary CTA accent (#810055 Light / #9A2E72 Dark)
+- Zero emojis: 100% crisp monochrome SVG icons rendered via QSvgRenderer
+"""
+from __future__ import annotations
+
+import os
+from typing import Dict, Iterable, Optional, Set
+
+from PyQt6.QtCore import QByteArray, QSize, Qt
+from PyQt6.QtGui import QIcon, QPainter, QPixmap
+from PyQt6.QtSvg import QSvgRenderer
+from PyQt6.QtSvgWidgets import QSvgWidget
+
+
+LIGHT_TOKENS: Dict[str, str] = {
+    "main": "#FFFFFF",
+    "pane": "#F4F5F7",
+    "chrome": "#ECEEF2",
+    "stepper": "#F7F8FA",
+    "footer": "#F9FAFB",
+    "row_hover": "#F7F8FA",
+    "row_selected": "#FAF3F7",
+    "row_selected_border": "#810055",
+    "control_bg": "#FFFFFF",
+    "control_hover": "#EFF2F6",
+    "border": "#D4D8DF",
+    "border_subtle": "#E6E9EE",
+    "control_border": "#BDC3CE",
+    "ink": "#1A1D23",
+    "ink_secondary": "#525866",
+    "ink_muted": "#737A88",
+    "brand_logo": "#810055",
+    "accent": "#810055",
+    "accent_hover": "#690045",
+    "accent_fg": "#FFFFFF",
+    "pass": "#157347",
+    "pass_bg": "#E9F5EE",
+    "pass_border": "#A3D4B8",
+    "warn": "#A15C07",
+    "warn_bg": "#FCF6EA",
+    "warn_border": "#E3C184",
+    "warn_ink": "#6D3D04",
+    "fail": "#B91C1C",
+    "fail_bg": "#FDF2F2",
+    "fail_border": "#E6B0B0",
+    "laser_input": "#0078D4",
+    "laser_input_bg": "#EEF6FC",
+    "laser_output": "#C2820A",
+    "laser_output_bg": "#FDF6E7",
+    "cad_top": "#FFFFFF",
+    "cad_left": "#EAECEF",
+    "cad_right": "#DFE3EA",
+    "cad_stroke": "#687080",
+    "cad_hidden": "#9AA2B0",
+    "cad_bore": "#CDD3DD",
+    "cad_ray": "#8E97A6",
+    "cad_node_bg": "#FFFFFF",
+    "cad_node_warn_bg": "#FCF6EA",
+    "camera_bg": "#14161A",
+    "overlay_scrim": "rgba(20, 24, 31, 130)",
+}
+
+DARK_TOKENS: Dict[str, str] = {
+    "main": "#1E1E1E",
+    "pane": "#252526",
+    "chrome": "#181818",
+    "stepper": "#202022",
+    "footer": "#202022",
+    "row_hover": "#252628",
+    "row_selected": "#2B1F27",
+    "row_selected_border": "#B3488C",
+    "control_bg": "#252526",
+    "control_hover": "#2D2E32",
+    "border": "#333337",
+    "border_subtle": "#2B2B2F",
+    "control_border": "#45454B",
+    "ink": "#E6E8EC",
+    "ink_secondary": "#9DA3AE",
+    "ink_muted": "#767C87",
+    "brand_logo": "#E6E8EC",
+    "accent": "#9A2E72",
+    "accent_hover": "#AC3A82",
+    "accent_fg": "#FFFFFF",
+    "pass": "#3FB950",
+    "pass_bg": "#1B2E22",
+    "pass_border": "#2E5A3D",
+    "warn": "#D29922",
+    "warn_bg": "#282216",
+    "warn_border": "#5C471E",
+    "warn_ink": "#F2DFB8",
+    "fail": "#F85149",
+    "fail_bg": "#331D1E",
+    "fail_border": "#6B2D30",
+    "laser_input": "#4CC2FF",
+    "laser_input_bg": "#1A2834",
+    "laser_output": "#E3B341",
+    "laser_output_bg": "#2D2516",
+    "cad_top": "#2D2F34",
+    "cad_left": "#23252A",
+    "cad_right": "#1C1E22",
+    "cad_stroke": "#7C8492",
+    "cad_hidden": "#4E5460",
+    "cad_bore": "#363940",
+    "cad_ray": "#5F6673",
+    "cad_node_bg": "#1E1E1E",
+    "cad_node_warn_bg": "#2B2315",
+    "camera_bg": "#121417",
+    "overlay_scrim": "rgba(10, 12, 16, 170)",
+}
+
+_CURRENT_THEME: str = "light"
+
+
+def normalize_theme(theme: Optional[str]) -> str:
+    return "dark" if str(theme or "").strip().lower() == "dark" else "light"
+
+
+def get_theme() -> str:
+    return _CURRENT_THEME
+
+
+def set_theme(theme: str) -> str:
+    global _CURRENT_THEME
+    _CURRENT_THEME = normalize_theme(theme)
+    return _CURRENT_THEME
+
+
+def theme_tokens(theme: Optional[str] = None) -> Dict[str, str]:
+    t = normalize_theme(theme or _CURRENT_THEME)
+    return DARK_TOKENS if t == "dark" else LIGHT_TOKENS
+
+
+def build_stylesheet(theme: Optional[str] = None) -> str:
+    """Build complete PyQt6 QSS for Light or Dark enterprise desktop mode."""
+    c = theme_tokens(theme)
+    return f"""
+/* ── Base Desktop Application ── */
+QMainWindow, QDialog {{
+    background-color: {c["main"]};
+    color: {c["ink"]};
+    font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif;
+    font-size: 13px;
+}}
+QWidget {{
+    color: {c["ink"]};
+    font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif;
+    font-size: 13px;
+}}
+QLabel {{
+    background: transparent;
+    color: {c["ink"]};
+}}
+
+/* ── Bar 1: Persistent Title / Header Bar ── */
+QFrame#headerBar, QFrame#brandStrip {{
+    background-color: {c["chrome"]};
+    border: none;
+    border-bottom: 1px solid {c["border"]};
+}}
+QLabel#brandOrg {{
+    color: {c["ink"]};
+    font-size: 13px;
+    font-weight: 600;
+}}
+QLabel#brandAppTitle {{
+    color: {c["ink_secondary"]};
+    font-size: 13px;
+    font-weight: 500;
+}}
+QLabel#brandMarkFallback {{
+    color: {c["brand_logo"]};
+    font-size: 17px;
+    font-weight: 700;
+}}
+QLabel#headerClock {{
+    color: {c["ink_secondary"]};
+    font-family: 'Cascadia Mono', 'Consolas', 'Menlo', monospace;
+    font-size: 12px;
+}}
+QLabel#headerStatus {{
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 8px;
+    border-radius: 3px;
+    border: 1px solid {c["border"]};
+    background-color: {c["main"]};
+    color: {c["ink"]};
+}}
+QLabel#sessionStripBadge {{
+    background-color: {c["main"]};
+    color: {c["ink"]};
+    border: 1px solid {c["border"]};
+    border-radius: 3px;
+    padding: 3px 9px;
+    font-family: 'Cascadia Mono', 'Consolas', 'Menlo', monospace;
+    font-size: 11px;
+    font-weight: 600;
+}}
+
+/* ── Segmented Theme Switch & Layout Switch ── */
+QFrame#segmentedHost {{
+    background-color: {c["main"]};
+    border: 1px solid {c["control_border"]};
+    border-radius: 4px;
+}}
+QPushButton#segBtn {{
+    background-color: transparent;
+    color: {c["ink_secondary"]};
+    border: none;
+    border-radius: 3px;
+    padding: 3px 10px;
+    font-size: 12px;
+    font-weight: 500;
+    min-height: 22px;
+}}
+QPushButton#segBtn:hover {{
+    color: {c["ink"]};
+}}
+QPushButton#segBtn[active="true"] {{
+    background-color: {c["pane"]};
+    color: {c["ink"]};
+    font-weight: 600;
+    border: 1px solid {c["border"]};
+}}
+
+/* ── Bar 2: Flat 4-Step Linear Workflow Bar ── */
+QFrame#stepBar {{
+    background-color: {c["stepper"]};
+    border: none;
+    border-bottom: 1px solid {c["border"]};
+}}
+QPushButton#stepItem {{
+    background-color: transparent;
+    color: {c["ink_muted"]};
+    border: none;
+    border-bottom: 2px solid transparent;
+    border-radius: 0px;
+    padding: 8px 12px 6px 12px;
+    font-size: 12.5px;
+    font-weight: 500;
+}}
+QPushButton#stepItem[stepState="done"] {{
+    color: {c["ink_secondary"]};
+}}
+QPushButton#stepItem[stepState="done"]:hover {{
+    color: {c["ink"]};
+}}
+QPushButton#stepItem[stepState="active"] {{
+    color: {c["ink"]};
+    font-weight: 600;
+    border-bottom: 2px solid {c["accent"]};
+}}
+QLabel#stepSep {{
+    color: {c["ink_muted"]};
+    font-size: 12px;
+    padding: 0 2px;
+}}
+
+/* ── Edge-to-Edge Split Panes ── */
+QFrame#leftPane {{
+    background-color: {c["main"]};
+    border: none;
+}}
+QFrame#rightPane {{
+    background-color: {c["pane"]};
+    border: none;
+    border-left: 1px solid {c["border"]};
+}}
+QFrame#wizardFooter {{
+    background-color: {c["footer"]};
+    border: none;
+    border-top: 1px solid {c["border"]};
+}}
+QFrame#statusBar {{
+    background-color: {c["chrome"]};
+    border: none;
+    border-top: 1px solid {c["border"]};
+}}
+QLabel#statusBarText {{
+    color: {c["ink_secondary"]};
+    font-size: 11.5px;
+}}
+QLabel#statusBarMono {{
+    color: {c["ink_secondary"]};
+    font-family: 'Cascadia Mono', 'Consolas', 'Menlo', monospace;
+    font-size: 11.5px;
+}}
+
+/* ── Typography ── */
+QLabel#pageTitleMain, QLabel#pageSectionTitle {{
+    color: {c["ink"]};
+    font-size: 18px;
+    font-weight: 600;
+}}
+QLabel#paneTitle {{
+    color: {c["ink"]};
+    font-size: 13px;
+    font-weight: 600;
+}}
+QLabel#pageSubtitle, QLabel#pageHint {{
+    color: {c["ink_secondary"]};
+    font-size: 12.5px;
+}}
+QLabel#pageMeta {{
+    color: {c["ink_muted"]};
+    font-size: 12px;
+}}
+QLabel#formLabel {{
+    color: {c["ink_secondary"]};
+    font-size: 12.5px;
+    font-weight: 500;
+    min-width: 136px;
+}}
+QLabel#monoValue {{
+    color: {c["ink"]};
+    font-family: 'Cascadia Mono', 'Consolas', 'Menlo', monospace;
+    font-size: 12px;
+    font-weight: 500;
+}}
+QLabel#metaErrorLabel {{
+    color: {c["fail"]};
+    font-size: 12px;
+    font-weight: 600;
+}}
+
+/* ── Flat InfoBar ── */
+QFrame#infoBar {{
+    background-color: {c["warn_bg"]};
+    border: 1px solid {c["warn_border"]};
+    border-radius: 4px;
+}}
+QLabel#infoBarText {{
+    color: {c["warn_ink"]};
+    font-size: 12.5px;
+}}
+
+/* ── Mode Radio Option Rows (Godrej Purple Selection + Visual Lift) ── */
+QFrame#radioOptionRow {{
+    background-color: {c["main"]};
+    border: 1px solid {c["border"]};
+    border-radius: 4px;
+}}
+QFrame#radioOptionRow:hover {{
+    background-color: {c["row_hover"]};
+    border-color: {c["control_border"]};
+}}
+QFrame#radioOptionRow[selected="true"] {{
+    background-color: {c["row_selected"]};
+    border: 2px solid {c["row_selected_border"]};
+    border-radius: 4px;
+}}
+QLabel#radioTitle {{
+    color: {c["ink"]};
+    font-size: 13.5px;
+    font-weight: 600;
+}}
+QLabel#radioTitle[selected="true"] {{
+    color: {c["row_selected_border"]};
+    font-size: 14.5px;
+    font-weight: 700;
+}}
+QLabel#radioDesc {{
+    color: {c["ink_secondary"]};
+    font-size: 12.5px;
+}}
+
+/* ── Flat Setup Step Rows (Page 3) ── */
+QFrame#setupRow {{
+    background-color: {c["main"]};
+    border: 1px solid {c["border"]};
+    border-radius: 4px;
+}}
+QFrame#setupRow:hover {{
+    background-color: {c["row_hover"]};
+    border-color: {c["control_border"]};
+}}
+QFrame#formCard, QFrame#modeCard {{
+    background-color: {c["main"]};
+    border: 1px solid {c["border"]};
+    border-radius: 4px;
+}}
+QFrame#subPanel {{
+    background-color: {c["main"]};
+    border: 1px solid {c["border"]};
+    border-radius: 4px;
+}}
+
+/* ── Buttons ── */
+QPushButton {{
+    background-color: {c["control_bg"]};
+    color: {c["ink"]};
+    font-weight: 500;
+    font-size: 12.5px;
+    padding: 6px 14px;
+    border: 1px solid {c["control_border"]};
+    border-radius: 4px;
+    min-height: 20px;
+}}
+QPushButton:hover {{
+    background-color: {c["control_hover"]};
+    border-color: {c["ink_secondary"]};
+}}
+QPushButton:disabled {{
+    color: {c["ink_muted"]};
+    background-color: {c["pane"]};
+    border-color: {c["border_subtle"]};
+}}
+QPushButton#pagePrimary, QPushButton#modeActionSeq {{
+    background-color: {c["accent"]};
+    color: {c["accent_fg"]};
+    font-weight: 600;
+    font-size: 13px;
+    padding: 7px 18px;
+    border: 1px solid {c["accent"]};
+    border-radius: 4px;
+    min-height: 22px;
+}}
+QPushButton#pagePrimary:hover, QPushButton#modeActionSeq:hover {{
+    background-color: {c["accent_hover"]};
+    border-color: {c["accent_hover"]};
+}}
+QPushButton#pagePrimary:disabled {{
+    background-color: {c["pane"]};
+    color: {c["ink_muted"]};
+    border-color: {c["border"]};
+}}
+QPushButton#pageSecondary, QPushButton#modeActionManual, QPushButton#btnSetup, QPushButton#btnOverride {{
+    background-color: {c["control_bg"]};
+    color: {c["ink"]};
+    font-weight: 500;
+    font-size: 12.5px;
+    padding: 6px 14px;
+    border: 1px solid {c["control_border"]};
+    border-radius: 4px;
+    min-height: 20px;
+}}
+QPushButton#pageSecondary:hover, QPushButton#btnSetup:hover, QPushButton#btnOverride:hover {{
+    background-color: {c["control_hover"]};
+    border-color: {c["accent"]};
+}}
+QPushButton#pageGhost {{
+    background-color: transparent;
+    color: {c["ink_secondary"]};
+    font-weight: 500;
+    font-size: 12.5px;
+    padding: 6px 12px;
+    border: 1px solid transparent;
+    border-radius: 4px;
+}}
+QPushButton#pageGhost:hover {{
+    background-color: {c["control_hover"]};
+    color: {c["ink"]};
+    border-color: {c["border"]};
+}}
+
+/* ── Live Command Toolbar & Transport Controls ── */
+QFrame#controlBar {{
+    background-color: {c["stepper"]};
+    border: none;
+    border-bottom: 1px solid {c["border"]};
+}}
+QPushButton#btnStart {{
+    background-color: {c["pass"]};
+    color: #FFFFFF;
+    font-weight: 600;
+    font-size: 12px;
+    padding: 5px 14px;
+    border: 1px solid {c["pass"]};
+    border-radius: 4px;
+    min-height: 22px;
+}}
+QPushButton#btnStart:hover {{
+    background-color: #115E3A;
+}}
+QPushButton#btnStart:disabled {{
+    background-color: {c["pane"]};
+    color: {c["ink_muted"]};
+    border-color: {c["border"]};
+}}
+QPushButton#btnStop {{
+    background-color: {c["fail"]};
+    color: #FFFFFF;
+    font-weight: 600;
+    font-size: 12px;
+    padding: 5px 14px;
+    border: 1px solid {c["fail"]};
+    border-radius: 4px;
+    min-height: 22px;
+}}
+QPushButton#btnStop:hover {{
+    background-color: #991B1B;
+}}
+QPushButton#btnStop:disabled {{
+    background-color: {c["pane"]};
+    color: {c["ink_muted"]};
+    border-color: {c["border"]};
+}}
+QPushButton#btnPause {{
+    background-color: {c["control_bg"]};
+    color: {c["warn"]};
+    font-weight: 600;
+    font-size: 12px;
+    padding: 5px 14px;
+    border: 1px solid {c["warn_border"]};
+    border-radius: 4px;
+    min-height: 22px;
+}}
+QPushButton#btnPause:hover {{
+    background-color: {c["warn_bg"]};
+}}
+QPushButton#btnPause:disabled {{
+    background-color: {c["pane"]};
+    color: {c["ink_muted"]};
+    border-color: {c["border"]};
+}}
+QPushButton#btnResume {{
+    background-color: {c["accent"]};
+    color: {c["accent_fg"]};
+    font-weight: 600;
+    font-size: 12px;
+    padding: 5px 14px;
+    border: 1px solid {c["accent"]};
+    border-radius: 4px;
+    min-height: 22px;
+}}
+QPushButton#btnResume:hover {{
+    background-color: {c["accent_hover"]};
+}}
+QPushButton#btnResume:disabled {{
+    background-color: {c["pane"]};
+    color: {c["ink_muted"]};
+    border-color: {c["border"]};
+}}
+
+/* ── Live 3-Column Panels ── */
+QFrame#stepListPanel {{
+    background-color: {c["pane"]};
+    border: none;
+    border-right: 1px solid {c["border"]};
+}}
+QLabel#stepPanelTitle {{
+    color: {c["ink_secondary"]};
+    font-size: 11.5px;
+    font-weight: 600;
+}}
+QFrame#instructionPanel {{
+    background-color: {c["main"]};
+    border: none;
+    border-right: 1px solid {c["border"]};
+}}
+QFrame#cameraWorkspace {{
+    background-color: {c["pane"]};
+    border: none;
+}}
+QFrame#cameraCell {{
+    background-color: {c["camera_bg"]};
+    border: 1px solid {c["border"]};
+    border-radius: 4px;
+}}
+QFrame#cameraCell[stepRole="input"] {{
+    border: 2px solid {c["laser_input"]};
+}}
+QFrame#cameraCell[stepRole="output"] {{
+    border: 2px solid {c["laser_output"]};
+}}
+QFrame#cameraCell[stepRole="both"] {{
+    border: 2px solid {c["laser_input"]};
+}}
+QFrame#insertCard {{
+    background-color: {c["laser_input_bg"]};
+    border: 1px solid {c["border"]};
+    border-left: 3px solid {c["laser_input"]};
+    border-radius: 4px;
+}}
+QFrame#expectCard {{
+    background-color: {c["pane"]};
+    border: 1px solid {c["border"]};
+    border-left: 3px solid {c["laser_output"]};
+    border-radius: 4px;
+}}
+
+/* ── Inputs, Combos, Tables, Progress Bars ── */
+QLineEdit, QTextEdit, QSpinBox, QDoubleSpinBox {{
+    background-color: {c["control_bg"]};
+    color: {c["ink"]};
+    border: 1px solid {c["control_border"]};
+    border-radius: 4px;
+    padding: 5px 9px;
+    selection-background-color: {c["accent"]};
+    selection-color: #FFFFFF;
+}}
+QLineEdit:focus, QTextEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {{
+    border: 1.5px solid {c["accent"]};
+}}
+QLineEdit[missing="true"] {{
+    border: 1.5px solid {c["fail"]};
+    background-color: {c["fail_bg"]};
+}}
+QComboBox, QComboBox#pageCombo {{
+    background-color: {c["control_bg"]};
+    color: {c["ink"]};
+    border: 1px solid {c["control_border"]};
+    border-radius: 4px;
+    padding: 5px 10px;
+    font-size: 13px;
+    min-height: 22px;
+}}
+QComboBox:hover, QComboBox#pageCombo:hover {{
+    border-color: {c["ink_secondary"]};
+}}
+QComboBox:focus, QComboBox#pageCombo:focus {{
+    border: 1.5px solid {c["accent"]};
+}}
+QComboBox::drop-down {{
+    border: none;
+    width: 24px;
+}}
+QComboBox QAbstractItemView {{
+    background-color: {c["main"]};
+    color: {c["ink"]};
+    selection-background-color: {c["accent"]};
+    selection-color: #FFFFFF;
+    border: 1px solid {c["border"]};
+    padding: 2px;
+}}
+QTableWidget, QListWidget {{
+    background-color: {c["main"]};
+    color: {c["ink"]};
+    border: 1px solid {c["border"]};
+    border-radius: 4px;
+    gridline-color: {c["border_subtle"]};
+    selection-background-color: {c["row_selected"]};
+    selection-color: {c["ink"]};
+}}
+QHeaderView::section {{
+    background-color: {c["pane"]};
+    color: {c["ink_secondary"]};
+    border: none;
+    border-right: 1px solid {c["border_subtle"]};
+    border-bottom: 1px solid {c["border"]};
+    padding: 6px 8px;
+    font-size: 11.5px;
+    font-weight: 600;
+}}
+QGroupBox {{
+    color: {c["ink"]};
+    border: 1px solid {c["border"]};
+    border-radius: 4px;
+    margin-top: 10px;
+    padding-top: 8px;
+    font-weight: 600;
+}}
+QGroupBox::title {{
+    subcontrol-origin: margin;
+    left: 10px;
+    padding: 0 4px;
+}}
+QCheckBox, QRadioButton {{
+    color: {c["ink"]};
+    spacing: 8px;
+}}
+QProgressBar {{
+    background-color: {c["pane"]};
+    border: 1px solid {c["border"]};
+    border-radius: 3px;
+    text-align: center;
+    color: {c["ink"]};
+    font-family: 'Cascadia Mono', 'Consolas', 'Menlo', monospace;
+    font-size: 11px;
+    font-weight: 600;
+    height: 20px;
+}}
+QProgressBar::chunk {{
+    background-color: {c["pass"]};
+    border-radius: 2px;
+}}
+QScrollArea {{
+    background: transparent;
+    border: none;
+}}
+QScrollBar:vertical {{
+    background: transparent;
+    width: 8px;
+    margin: 0;
+}}
+QScrollBar::handle:vertical {{
+    background: {c["control_border"]};
+    border-radius: 4px;
+    min-height: 24px;
+}}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+    height: 0px;
+}}
+QScrollBar:horizontal {{
+    background: transparent;
+    height: 8px;
+    margin: 0;
+}}
+QScrollBar::handle:horizontal {{
+    background: {c["control_border"]};
+    border-radius: 4px;
+    min-width: 24px;
+}}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
+    width: 0px;
+}}
+QWidget#sessionBusyOverlay {{
+    background-color: {c["overlay_scrim"]};
+}}
+"""
+
+
+def status_pill_qss(state: str, theme: Optional[str] = None) -> str:
+    c = theme_tokens(theme)
+    s = str(state or "stopped").lower()
+    if s in ("running", "pass", "ready"):
+        bg, fg, brd = c["pass_bg"], c["pass"], c["pass_border"]
+    elif s in ("paused", "warn"):
+        bg, fg, brd = c["warn_bg"], c["warn"], c["warn_border"]
+    elif s == "fail":
+        bg, fg, brd = c["fail_bg"], c["fail"], c["fail_border"]
+    else:
+        bg, fg, brd = c["pane"], c["ink_secondary"], c["border"]
+    return (
+        f"background-color: {bg}; color: {fg}; border: 1px solid {brd}; "
+        "border-radius: 3px; padding: 3px 8px; font-size: 11px; font-weight: 600;"
+    )
+
+
+# ──────────────────────────────────────────────
+# Crisp Monochrome Vector SVG Icons (Zero Emojis)
+# ──────────────────────────────────────────────
+
+_SVG_ICONS: Dict[str, str] = {
+    "play": '<polygon points="6 4 20 12 6 20 6 4" fill="currentColor" stroke="none"/>',
+    "stop": '<rect x="5" y="5" width="14" height="14" rx="1.5" fill="currentColor" stroke="none"/>',
+    "pause": '<rect x="6" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="none"/><rect x="14" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="none"/>',
+    "resume": '<polygon points="5 4 15 12 5 20 5 4" fill="currentColor" stroke="none"/><line x1="18" y1="4" x2="18" y2="20"/>',
+    "override": '<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4 12.5-12.5z"/>',
+    "volume_on": '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>',
+    "volume_off": '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/>',
+    "grid": '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
+    "focus": '<rect x="3" y="3" width="18" height="11" rx="1"/><rect x="3" y="17" width="5" height="4" rx="1"/><rect x="9.5" y="17" width="5" height="4" rx="1"/><rect x="16" y="17" width="5" height="4" rx="1"/>',
+    "chevron_left": '<polyline points="15 18 9 12 15 6"/>',
+    "chevron_right": '<polyline points="9 18 15 12 9 6"/>',
+    "check": '<polyline points="20 6 9 17 4 12"/>',
+    "x": '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>',
+    "alert": '<path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>',
+    "sun": '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>',
+    "moon": '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>',
+    "camera": '<path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/>',
+    "plus": '<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>',
+    "copy": '<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+    "trash": '<polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/>',
+    "refresh": '<polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>',
+    "home": '<path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/>',
+}
+
+
+def make_svg_icon(name: str, color: Optional[str] = None, size: int = 16) -> QIcon:
+    """Render a crisp vector SVG icon to QIcon at the requested pixel size."""
+    body = _SVG_ICONS.get(name, "")
+    if not body:
+        return QIcon()
+    stroke = color or theme_tokens()["ink"]
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" '
+        f'viewBox="0 0 24 24" fill="none" stroke="{stroke}" stroke-width="2" '
+        f'stroke-linecap="round" stroke-linejoin="round">{body.replace("currentColor", stroke)}</svg>'
+    )
+    renderer = QSvgRenderer(QByteArray(svg.encode("utf-8")))
+    pm = QPixmap(size * 2, size * 2)
+    pm.setDevicePixelRatio(2.0)
+    pm.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pm)
+    renderer.render(painter)
+    painter.end()
+    return QIcon(pm)
+
+
+# ──────────────────────────────────────────────
+# Official Godrej Vector SVG Logo Widget
+# ──────────────────────────────────────────────
+
+def _find_godrej_svg_path(project_root: Optional[str] = None) -> Optional[str]:
+    candidates = []
+    if project_root:
+        candidates.append(os.path.join(project_root, "assets", "godrej-logo.svg"))
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates.append(os.path.normpath(os.path.join(here, "..", "assets", "godrej-logo.svg")))
+    candidates.append(os.path.join(os.getcwd(), "assets", "godrej-logo.svg"))
+    for p in candidates:
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+class GodrejLogoWidget(QSvgWidget):
+    """Crisp theme-adaptive official Godrej SVG wordmark (20px height)."""
+
+    def __init__(self, project_root: Optional[str] = None, height_px: int = 22, parent=None):
+        super().__init__(parent)
+        self._height_px = height_px
+        self._raw_svg = ""
+        path = _find_godrej_svg_path(project_root)
+        if path:
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    self._raw_svg = f.read()
+            except OSError:
+                self._raw_svg = ""
+        self.setFixedSize(QSize(int(round(height_px * 2.08)), height_px))
+        self.apply_theme(get_theme())
+
+    @property
+    def has_svg(self) -> bool:
+        return bool(self._raw_svg)
+
+    def apply_theme(self, theme: Optional[str] = None) -> None:
+        if not self._raw_svg:
+            return
+        color = theme_tokens(theme)["brand_logo"]
+        colored = self._raw_svg.replace("currentColor", color)
+        self.load(QByteArray(colored.encode("utf-8")))
+
+
+# ──────────────────────────────────────────────
+# Isometric 6-Face Optical Cell Face Map (SVG)
+# ──────────────────────────────────────────────
+
+def build_optical_cell_svg(
+    mapped_faces: Optional[Iterable[str]] = None,
+    theme: Optional[str] = None,
+) -> str:
+    """Build the clean CAD-style Isometric 6-Face Optical Cell Face Map SVG."""
+    c = theme_tokens(theme)
+    mapped: Set[str] = {str(f).upper() for f in (mapped_faces if mapped_faces is not None else "ABCDEF")}
+
+    def face_node(letter: str, x: int, y: int, lx1: int, ly1: int, lx2: int, ly2: int) -> str:
+        ok = letter in mapped
+        ray_color = c["cad_ray"] if ok else c["warn"]
+        ray_dash = "" if ok else 'stroke-dasharray="4 3"'
+        box_bg = c["cad_node_bg"] if ok else c["cad_node_warn_bg"]
+        box_stroke = c["border"] if ok else c["warn"]
+        dot_color = c["pass"] if ok else c["warn"]
+        sub_txt = "Mapped" if ok else "Unassigned"
+        sub_color = c["ink_muted"] if ok else c["warn"]
+        return (
+            f'<line x1="{lx1}" y1="{ly1}" x2="{lx2}" y2="{ly2}" stroke="{ray_color}" stroke-width="1.2" {ray_dash}/>'
+            f'<circle cx="{lx2}" cy="{ly2}" r="2.2" fill="{ray_color}"/>'
+            f'<g>'
+            f'<rect x="{x}" y="{y}" width="84" height="32" rx="3" fill="{box_bg}" stroke="{box_stroke}" stroke-width="1.1"/>'
+            f'<circle cx="{x + 12}" cy="{y + 11}" r="3.2" fill="{dot_color}"/>'
+            f'<text x="{x + 21}" y="{y + 15}" font-family="Segoe UI, sans-serif" font-size="11.5" font-weight="600" fill="{c["ink"]}">Face {letter}</text>'
+            f'<text x="{x + 21}" y="{y + 27}" font-family="Cascadia Mono, Consolas, monospace" font-size="9.5" fill="{sub_color}">{sub_txt}</text>'
+            f'</g>'
+        )
+
+    nodes = "".join([
+        face_node("A", 138, 6, 180, 38, 180, 68),
+        face_node("B", 12, 68, 96, 84, 134, 98),
+        face_node("C", 264, 68, 264, 84, 226, 98),
+        face_node("D", 12, 144, 96, 158, 134, 144),
+        face_node("E", 264, 144, 264, 158, 226, 144),
+        face_node("F", 138, 198, 180, 198, 180, 168),
+    ])
+
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 236">'
+        f'<line x1="180" y1="38" x2="180" y2="198" stroke="{c["border_subtle"]}" stroke-width="1" stroke-dasharray="2 4"/>'
+        f'<line x1="92" y1="117" x2="268" y2="117" stroke="{c["border_subtle"]}" stroke-width="1" stroke-dasharray="2 4"/>'
+        f'<polygon points="180,60 236,84 180,108 124,84" fill="{c["cad_top"]}" stroke="{c["cad_stroke"]}" stroke-width="1.35" stroke-linejoin="round"/>'
+        f'<polygon points="124,84 180,108 180,174 124,150" fill="{c["cad_left"]}" stroke="{c["cad_stroke"]}" stroke-width="1.35" stroke-linejoin="round"/>'
+        f'<polygon points="180,108 236,84 236,150 180,174" fill="{c["cad_right"]}" stroke="{c["cad_stroke"]}" stroke-width="1.35" stroke-linejoin="round"/>'
+        f'<g stroke="{c["cad_hidden"]}" stroke-width="1" stroke-dasharray="3 3" fill="none">'
+        f'<line x1="180" y1="60" x2="180" y2="126"/>'
+        f'<line x1="180" y1="126" x2="124" y2="150"/>'
+        f'<line x1="180" y1="126" x2="236" y2="150"/>'
+        f'</g>'
+        f'<g fill="{c["cad_bore"]}" stroke="{c["cad_stroke"]}" stroke-width="0.9">'
+        f'<ellipse cx="163" cy="83" rx="6" ry="3.2"/>'
+        f'<ellipse cx="180" cy="75" rx="5" ry="2.7"/>'
+        f'<ellipse cx="197" cy="83" rx="6" ry="3.2"/>'
+        f'<ellipse cx="180" cy="92" rx="5.5" ry="3"/>'
+        f'<ellipse cx="143" cy="119" rx="4.2" ry="6.2" transform="rotate(-22 143 119)"/>'
+        f'<ellipse cx="162" cy="134" rx="4.2" ry="6.2" transform="rotate(-22 162 134)"/>'
+        f'<ellipse cx="217" cy="119" rx="4.2" ry="6.2" transform="rotate(22 217 119)"/>'
+        f'<ellipse cx="198" cy="134" rx="4.2" ry="6.2" transform="rotate(22 198 134)"/>'
+        f'</g>'
+        f'{nodes}'
+        f'</svg>'
+    )
+
+
+class OpticalCellFaceMapWidget(QSvgWidget):
+    """Live Isometric 6-Face Optical Cell Face Map widget synced to camera mapping + theme."""
+
+    def __init__(self, mapped_faces: Optional[Iterable[str]] = None, parent=None):
+        super().__init__(parent)
+        self._mapped_faces: Set[str] = {str(f).upper() for f in (mapped_faces if mapped_faces is not None else "ABCDEF")}
+        self._theme: str = get_theme()
+        self.setMinimumSize(300, 200)
+        self.setMaximumHeight(260)
+        self._rerender()
+
+    def set_mapped_faces(self, mapped_faces: Iterable[str]) -> None:
+        self._mapped_faces = {str(f).upper() for f in mapped_faces}
+        self._rerender()
+
+    def apply_theme(self, theme: Optional[str] = None) -> None:
+        self._theme = normalize_theme(theme or get_theme())
+        self._rerender()
+
+    def _rerender(self) -> None:
+        svg = build_optical_cell_svg(self._mapped_faces, self._theme)
+        self.load(QByteArray(svg.encode("utf-8")))

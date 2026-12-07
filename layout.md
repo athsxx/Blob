@@ -1,0 +1,210 @@
+# Manifold Optical Inspection — UI Architecture & Layout Specification
+
+> **Living Project Ledger (`Manifold-blob` only).**  
+> This document is the single source of truth for the visual system, page-to-page navigation, window linkage, hardware camera-state rules, and PyQt6 implementation mapping across the entire standalone desktop application. Update this file whenever any screen, modal, or navigation flow is designed, revised, or approved.
+
+---
+
+## 1. Visual Design System (Locked from Screen 01 v4)
+
+### Core Principles
+- **Native Enterprise Desktop Feel:** Modeled on matte `.NET / WPF / WinUI 3` and precision metrology software (Visual Studio, Zeiss Calypso, Keyence CV-X). Flat edge-to-edge panes separated by crisp `1px` hairline splitters—no floating web/SaaS cards, no decorative gradients, no neon glows, no emojis.
+- **Seamless & Guided:** Every pre-inspection page shares the exact same persistent shell (`Titlebar` + `Linear Step Bar` + `Edge-to-Edge Split Workspace` + `Native Status Bar`) with one anchored bottom wizard footer and a single clear primary action.
+- **Official Brand Asset:** [assets/godrej-logo.svg](assets/godrej-logo.svg) rendered inline via `QSvgWidget` at `20px` height (`#810055` in Light Mode, `#E6E8EC` in Dark Mode).
+- **Godrej Purple Selection Accent:** Active selections (such as the selected mode option on Page 0), active step underline, and primary CTA buttons use restrained **Godrej Purple** (`#810055` Light / `#9A2E72`–`#B3488C` Dark). Selected choice rows subtly magnify (`scale(1.022)` / subtle elevation lift, respecting `prefers-reduced-motion`).
+- **Typography & Geometry:** System desktop sans (`Segoe UI Variable` / `Segoe UI` / `-apple-system`, `13px` base), tabular monospace (`Cascadia Mono` / `Consolas`) for Prod Orders, Op Nos., counts, FPS, and clocks. Control radius `4px`, splitter strokes `1px`, 100% monochrome vector SVG icons.
+- **Runtime Stack:** Python + **PyQt6** (QSS Light/Dark ThemeManager + `QSvgWidget`/`QPainter`), compiled into a standalone Windows `.exe` (`PyInstaller --onedir` + Inno Setup) with `mp.freeze_support()` and in-process return-to-start (replacing `os.execv`).
+
+### Color Tokens (Light & Dark Mode)
+
+| Semantic Token | Light Mode (WinUI / Neutral Steel) | Dark Mode (Control Room Graphite) | Usage |
+|---|---|---|---|
+| `--app-main` | `#FFFFFF` | `#1E1E1E` | Primary workspace pane |
+| `--app-pane` | `#F4F5F7` | `#252526` | Secondary / engineering / side pane |
+| `--app-chrome` | `#ECEEF2` | `#181818` | Native Titlebar & Bottom Status Bar |
+| `--app-stepper` | `#F7F8FA` | `#202022` | Linear 4-step workflow bar |
+| `--app-footer` | `#F9FAFB` | `#202022` | Anchored wizard bottom action bar |
+| `--app-border` | `#D4D8DF` | `#333337` | Edge-to-edge `1px` splitters & frames |
+| `--app-border-subtle` | `#E6E9EE` | `#2B2B2F` | Internal row dividers & CAD centerlines |
+| `--app-control-border` | `#BDC3CE` | `#45454B` | Inputs, combos, secondary buttons |
+| `--app-ink` | `#1A1D23` | `#E6E8EC` | Primary headings & body text |
+| `--app-ink-secondary` | `#525866` | `#9DA3AE` | Subtitles, labels, descriptions |
+| `--app-ink-muted` | `#737A88` | `#767C87` | Inactive steps, disabled text |
+| `--app-brand-logo` | `#810055` | `#E6E8EC` | Official Godrej SVG logo fill |
+| `--app-accent` | `#810055` | `#9A2E72` | Primary button (`Continue`), active step underline |
+| `--app-accent-hover` | `#690045` | `#AC3A82` | Primary button hover |
+| `--app-row-selected` | `#FAF3F7` | `#2B1F27` | Selected option row tint (magnified `1.022×`) |
+| `--app-row-selected-border` | `#810055` | `#B3488C` | Selected option border, radio dot & title |
+| `--app-pass` | `#157347` | `#3FB950` | Pass verdict, mapped camera dot, ready state |
+| `--app-warn` | `#A15C07` | `#D29922` | Unassigned camera, InfoBar icon, burr warn |
+| `--app-fail` | `#B91C1C` | `#F85149` | Fail verdict, missing required field highlight |
+| `--app-laser-input` | `#0078D4` | `#4CC2FF` | Live camera tile: active laser insertion face |
+| `--app-laser-output` | `#C2820A` | `#E3B341` | Live camera tile: expected light-out face |
+
+---
+
+## 2. Persistent Application Shell Anatomy
+
+1. **Bar 1 — Native Titlebar (`38px`):**
+   - Left: Official inline Godrej SVG (`height: 20px`) + `Aerospace` | `Manifold Optical Inspection`
+   - Right: Segmented `Light | Dark` theme switch + live tabular clock (`HH:MM:SS`) + native window caption controls (`—`, `□`, `✕`). *(On Live Dashboard, compact Job/Manifold badge joins the right/center zone.)*
+2. **Bar 2 — Flat 4-Step Workflow Bar (`36px`, visible on Steps 1–3; collapses into Live Control Toolbar on Step 4):**
+   - `1. Mode` › `2. Manifold & Job` *(or `2. Rule & Job` in Manual mode)* › `3. Camera Setup` › `4. Live Inspection`
+   - Active step marked by a `2px` Godrej Purple bottom border.
+3. **Main Content Area (Edge-to-Edge Split Panes):**
+   - Separated by crisp `1px` hairline splitters (no rounded outer margin gaps).
+4. **Bar 3 — Native Status Bar (`26px`):**
+   - Left: Hardware state dot (`Idle — cameras closed` / `Opening cameras…` / `Live — 6/6 streaming`) | Active config path (`config/DALIA`)
+   - Right: `Godrej Aerospace · Plant 8` | `v2.0`
+
+---
+
+## 3. Navigation Topology & Camera Hardware Rules
+
+> **Critical Hardware Invariant:** USB camera worker processes (`camera_worker.py`) MUST remain **CLOSED** across Pages 0, 1, 2, and 3 and across all calibration modals (`Assign Camera Faces`, `Place Hole ROIs`, `Diagnostics`). Workers ONLY open upon entering **Page 4 (Live Inspection)**, and MUST be cleanly terminated and joined before returning to Page 0.
+
+```mermaid
+flowchart TD
+    P0["Page 0: Start & Mode Selection\n(Cameras CLOSED)"]
+    P1["Page 1: Manifold & Required Job Details\n(Sequential · Cameras CLOSED)"]
+    P2["Page 2: Single-Rule & Required Job Details\n(Manual · Cameras CLOSED)"]
+    P3["Page 3: Camera & ROI Setup\n(Cameras CLOSED)"]
+    P4["Page 4: Live Inspection Dashboard\n(Cameras OPEN — 6 Workers)"]
+
+    M_ADD["Modal: Add New Manifold"]
+    M_ASSIGN["Modal: Assign Camera Faces"]
+    M_ROI["Modal: Place Hole ROIs"]
+    M_RULES["Modal: Hole Connections Editor"]
+    M_MAN["Modal: Manual Check (Pass/Fail)"]
+    M_OVR["Modal: Manual Override"]
+    M_BUSY["Overlay: Opening Cameras / Busy"]
+
+    %% Proposed New Windows (Section 5)
+    P_SUM["[Proposed] Modal: Inspection Summary & Export"]
+    P_LOGS["[Proposed] Window: Session History & Audit Logs"]
+    P_DIAG["[Proposed] Window: Hardware & Camera Diagnostics"]
+    P_BURR["[Proposed] Modal: Burr Warning / Borescope Confirm"]
+    P_PREF["[Proposed] Window: Station Settings"]
+
+    P0 -->|"Sequential + Continue"| P1
+    P0 -->|"Manual + Continue"| P2
+    P0 -->|"Open setup now"| P3
+    P1 -->|"Back"| P0
+    P2 -->|"Back"| P0
+
+    P1 -->|"Add new manifold"| M_ADD
+    P2 -->|"Add new manifold"| M_ADD
+    P1 -->|"Setup needed / checkbox ON"| P3
+    P2 -->|"Setup needed / checkbox ON"| P3
+    P1 -->|"Setup complete & 3 fields valid"| P4
+    P2 -->|"Setup complete & rule + 3 fields valid"| P4
+
+    P3 -->|"Back"| P1
+    P3 -->|"Back (if from Manual)"| P2
+    P3 -->|"Assign camera faces"| M_ASSIGN
+    P3 -->|"Place hole ROIs"| M_ROI
+    P3 -->|"Hole connections"| M_RULES
+    P3 -->|"Continue to live (3 fields valid + port map OK)"| P4
+
+    P4 -.->|"Handshake"| M_BUSY
+    P4 -->|"Manual step active"| M_MAN
+    P4 -->|"Override button"| M_OVR
+    P4 -->|"All steps done"| P_SUM
+    P4 -->|"Burr WARN detected"| P_BURR
+    P4 -->|"Return to Start (Stop & Release Workers)"| P0
+
+    P0 -.->|"Optional utility"| P_LOGS
+    P0 -.->|"Optional utility"| P_DIAG
+    P0 -.->|"Optional utility"| P_PREF
+```
+
+---
+
+## 4. Screen & Window Registry (Connected Link Matrix)
+
+| ID | Screen / Window | Type | PyQt6 Source | Camera State | Linked From | Links To | Status | Prototype Artifact |
+|---|---|---|---|---|---|---|---|---|
+| **01** | **App Shell + Page 0: Start & Mode Selection** | Main Page (Stack 0) | `src/dashboard.py` (`DashboardWindow`, `ModeSelectionPage`) | **CLOSED** | App launch, Page 1/2 Back, Page 4 Return-to-Start | Page 1 (Sequential), Page 2 (Manual), Page 3 (`Open setup now`) | **Designed (v4 + Purple Magnify)** | [screen_01_shell_and_start_v4.html](file:///Users/a91788/.gemini/antigravity/brain/d3220429-4a47-4000-9927-d06128b4db86/screen_01_shell_and_start_v4.html) |
+| **02** | **Page 1: Sequential Setup (Manifold & Required Job Details)** | Main Page (Stack 1) | `src/dashboard.py` (`ManifoldSelectionPage`) | **CLOSED** | Page 0 (Sequential), Page 3 Back | Page 0 (Back), Modal 10 (Add Manifold), Page 3 (Setup), Page 4 (Live — requires `Prod Order`, `Op No.`, `Salary Code`) | **Designed (v1)** | [screen_02_sequential_setup_and_add_manifold.html](file:///Users/a91788/.gemini/antigravity/brain/d3220429-4a47-4000-9927-d06128b4db86/screen_02_sequential_setup_and_add_manifold.html) |
+| **03** | **Page 2: Manual Setup (Single Rule & Required Job Details)** | Main Page (Stack 2) | `src/dashboard.py` (`ManualInspectionSetupPage`) | **CLOSED** | Page 0 (Manual), Page 3 Back | Page 0 (Back), Modal 10 (Add Manifold), Page 3 (Setup), Page 4 (Live — requires Rule + 3 job fields) | **Designed (v1)** | [screen_03_manual_setup.html](file:///Users/a91788/.gemini/antigravity/brain/d3220429-4a47-4000-9927-d06128b4db86/screen_03_manual_setup.html) |
+| **04** | **Page 3: Camera & ROI Setup** | Main Page (Stack 3) | `src/dashboard.py` (`PreInspectionSetupPage`) | **CLOSED** | Page 0 (`Open setup now`), Page 1/2 (first run or setup checkbox) | Page 1 or 2 (Back), Modals 07, 08, 09, Page 4 (Continue — guards port map + 3 job fields + ROI pre-flight check) | **Designed (v1)** | [screen_04_camera_setup_and_modals.html](file:///Users/a91788/.gemini/antigravity/brain/d3220429-4a47-4000-9927-d06128b4db86/screen_04_camera_setup_and_modals.html) |
+| **05** | **Page 4: Live Inspection Dashboard** | Main Page (Stack 4) | `src/dashboard.py` (`DashboardWindow`, `StepListPanel`, `InstructionPanel`, `CameraWidget`) | **OPEN (6 workers)** | Page 1, Page 2, Page 3 | Modals 11 (`ManualCheckDialog`, `OverrideDialog`, `SessionBusyOverlay`), Proposed Summary Modal, Page 0 (clean worker stop) | **Designed (v1)** | [screen_05_live_dashboard_and_modals.html](file:///Users/a91788/.gemini/antigravity/brain/d3220429-4a47-4000-9927-d06128b4db86/screen_05_live_dashboard_and_modals.html) |
+| **06** | **Global Header & Status Bar (Live Mode Variant)** | Shell State | `src/dashboard.py` | **OPEN** | Active on Page 4 | Displays `MANIFOLD · PROD ORDER · OP NO · SALARY · MODE · STATUS` + Theme Switch | **Designed (v1, inside Screen 05)** | [screen_05_live_dashboard_and_modals.html](file:///Users/a91788/.gemini/antigravity/brain/d3220429-4a47-4000-9927-d06128b4db86/screen_05_live_dashboard_and_modals.html) |
+| **07** | **Assign Camera Faces** | Modal Dialog | `src/camera_setup_ui.py` (`FaceAssignWizardDialog`) | **CLOSED** (scans 1-by-1) | Page 3 (`Assign faces…`) | Saves `camera_port_map.json` + `cameras.json` → returns to Page 3 & updates Optical Cell Face Map | **Designed (v1, inside Screen 04)** | [screen_04_camera_setup_and_modals.html](file:///Users/a91788/.gemini/antigravity/brain/d3220429-4a47-4000-9927-d06128b4db86/screen_04_camera_setup_and_modals.html) |
+| **08** | **Place Hole ROIs** | Full-Size Modal Dialog | `src/roi_editor.py` (`RoiEditorDialog`) | **CLOSED** (freezes 1 face at a time) | Page 3 (`Place ROIs…`), Modal 10 | Saves `hole_positions_cam0..5.json` → returns to Page 3 & updates ROI readiness | **Designed (v1, inside Screen 04)** | [screen_04_camera_setup_and_modals.html](file:///Users/a91788/.gemini/antigravity/brain/d3220429-4a47-4000-9927-d06128b4db86/screen_04_camera_setup_and_modals.html) |
+| **09** | **Hole Connections Editor** | Modal Dialog | `src/rule_editor_ui.py` (`RuleEditorDialog`) | **CLOSED** | Page 3 (`Edit connections…`), Modal 10 | Dry-run diff confirmation → atomic save `connectivity_rules.json` + `.xlsx` import/export → returns to Page 3 | **Designed (v1, inside Screen 04)** | [screen_04_camera_setup_and_modals.html](file:///Users/a91788/.gemini/antigravity/brain/d3220429-4a47-4000-9927-d06128b4db86/screen_04_camera_setup_and_modals.html) |
+| **10** | **Add New Manifold** | Modal Dialog | `src/manifold_setup_ui.py` (`AddManifoldDialog`) | **CLOSED** | Page 1 (`New manifold`), Page 2 (`New manifold`) | Creates `config/<folder>/`, launches Modal 09 & 08, refreshes manifold dropdowns | **Designed (v1, inside Screen 02)** | [screen_02_sequential_setup_and_add_manifold.html](file:///Users/a91788/.gemini/antigravity/brain/d3220429-4a47-4000-9927-d06128b4db86/screen_02_sequential_setup_and_add_manifold.html) |
+| **11** | **Live Overlays & Modals + Inspection Summary** | Modals / Overlay | `src/dashboard.py`, `src/session_overlay.py` | **OPEN** | Page 4 | `SessionBusyOverlay` (camera handshake), `ManualCheckDialog` (no close `✕`), `OverrideDialog`, Proposed `Inspection Summary & Report Dialog` | **Designed (v1, inside Screen 05)** | [screen_05_live_dashboard_and_modals.html](file:///Users/a91788/.gemini/antigravity/brain/d3220429-4a47-4000-9927-d06128b4db86/screen_05_live_dashboard_and_modals.html) |
+
+### Detailed Spec — Screen 01 (App Shell + Page 0)
+- **Layout:** `38px` Titlebar (Official Godrej SVG + `Aerospace | Manifold Optical Inspection` + `Light | Dark` switch + Clock + Window Captions) → `36px` Step Bar (`1. Mode` active, `2. Manifold & Job` / `2. Rule & Job`, `3. Camera Setup`, `4. Live Inspection`) → Edge-to-edge `56% / 44%` split separated by `1px` splitter → `26px` Status Bar.
+- **Left Pane (56%):**
+  - Heading: `Select inspection mode` + `Cameras stay off until live inspection begins.`
+  - Conditional inline `InfoBar`: shown whenever camera port map is incomplete (e.g., Face F unassigned).
+  - Radio selection list (`Sequential inspection` default selected, `Manual check (single rule)`): selected row highlights in **Godrej Purple** (`#810055` Light / `#B3488C` Dark border, `#FAF3F7` / `#2B1F27` surface tint, purple radio dot + title) and **magnifies smoothly (`scale(1.022)`)** with subtle elevation shadow.
+  - Inline checkbox: `Run camera and ROI setup before opening live view` (auto-checked when Face F / port map incomplete) + `Open setup now` button.
+  - Anchored `56px` bottom wizard footer: dynamic next-step summary + single Godrej Purple **`Continue`** button.
+- **Right Pane (44%, `#F4F5F7` / `#252526`):**
+  - Header: `Optical cell face map` + live mapped count (`6 / 6 mapped` green or `Face F unassigned` amber).
+  - Pure SVG **Isometric 6-Face Optical Cell Schematic** (clickable/focusable Faces A–F with sightlines & drilled bores).
+  - 3 tabular spec rows: `Active manifold` (`DALIA (74 rules)`), `Camera port map` (`6 of 6 faces mapped`), `Capture profile` (`1280 × 800, 5 fps`).
+- **Required Data Passed Forward:** `selected_mode` (`"sequential"` | `"custom"`), `force_setup` (`bool`).
+
+### Detailed Spec — Screen 02 (Page 1: Sequential Setup + Modal 10: Add New Manifold)
+- **Layout:** Same `38px` Titlebar + `36px` Step Bar (`1. Mode [✓]` › **`2. Manifold & Job`** active › `3. Camera Setup` › `4. Live Inspection`) → Edge-to-edge `58% / 42%` split → `26px` Status Bar (`Mode: Sequential | config/<folder>`).
+- **Left Pane (58%):** `Manifold model` dropdown + `New manifold` button (opens Modal 10); required monospace inputs `Prod order number *`, `Operation number *`, `Salary code *` with live inline + red-border validation (`aria-invalid`); anchored `56px` footer (`Back`, `Camera & ROI setup`, dynamic Godrej Purple primary button: `Start live inspection` when calibrated or `Continue to camera setup` when uncalibrated).
+- **Right Pane (42%):** `Recipe readiness` status, flat 6-face ROI coverage matrix (`Face A..F`), and 4 tabular spec lines including live dynamic `Session log folder` path preview (`logs/sessions/YYYY-MM-DD_SNNN_<ProdOrder>_<OpNo>/`).
+- **Attached Modal 10 (`AddManifoldDialog`):** `560px` native modal with `Export blank template (.xlsx)`, `Display name *` auto-slugifying `Config folder ID *`, 3-source `Start rules from` selector (with inline Excel file picker for `.xlsx/.csv`), `Files to create` checklist, live creation, and post-create `1. Edit Hole Connections…` / `2. Place Hole ROIs…` launch buttons.
+- **Required Data Passed Forward:** `selected_manifold`, `operator_metadata = {prod_order_number, operation_number, salary_code}` (all 3 non-empty).
+
+### Detailed Spec — Screen 03 (Page 2: Manual Single-Rule Setup)
+- **Layout:** Same `38px` Titlebar + `36px` Step Bar (`1. Mode [✓]` › **`2. Rule & Job`** active › `3. Camera Setup` › `4. Live Inspection`) → Edge-to-edge `58% / 42%` split → `26px` Status Bar (`Mode: Manual (Single Rule) | config/<folder>`).
+- **Left Pane (58%):** `Manifold model` + `New manifold` trigger (Modal 10), `Input face` (`Face A`–`Face F`) live-filtering `Inspection rule` (including compound faces `A/E`, `A/F`, `C/F` and `[Manual]` rules), `1px` divider, required monospace inputs (`Prod order number *`, `Operation number *`, `Salary code *`) with live inline validation, and anchored `56px` footer (`Back`, `Camera & ROI setup`, primary Godrej Purple `Start manual check`).
+- **Right Pane (42%):** `Selected rule path` inspector with execution badge (`Auto · 2.0 s dwell` / `Manual · No timer`), flat optical path diagram (`INSERT LASER` → vertical SVG connector → ordered `EXPECT LIGHT AT` target list with Mandatory/Optional & ROI placed indicators), and 3 tabular spec rows (`Rule ID`, `Logic & timeout`, live `Session log folder`).
+- **Required Data Passed Forward:** `selected_manifold`, `custom_rule_id`, `operator_metadata = {prod_order_number, operation_number, salary_code}`.
+
+### Detailed Spec — Screen 04 (Page 3: Camera & ROI Setup + Modals 07, 08, 09)
+- **Layout:** Same `38px` Titlebar + `36px` Step Bar (`1. Mode [✓]` › `2. Manifold & Job [✓]` › **`3. Camera Setup`** active › `4. Live Inspection`) → Edge-to-edge `56% / 44%` split → `26px` Status Bar (`Idle — cameras closed | Step 3: Camera & ROI Setup | config/DALIA`).
+- **Left Pane (56%):** Flat ordered 3-step calibration list separated by `1px` rules (`1. Assign camera faces` → Modal 07, `2. Place hole ROIs` → Modal 08, `3. Hole connections` → Modal 09), inline pre-flight `InfoBar` when ROIs are missing + inline confirmation prompt on `Continue to live inspection`, and anchored `56px` footer (`Back`, Godrej Purple `Continue to live inspection`).
+- **Right Pane (44%):** Dense `.NET DataGrid` (`Face`, `USB Index`, `ROI File`, `ROIs Placed` for Faces A–F; clicking any row opens Modal 08 directly on that face) + `Capture profile` & `Port map file` rows.
+- **Attached Calibration Windows:**
+  - **Modal 07 (`FaceAssignWizardDialog`, `780px`):** Sequential `Scan cameras`, 3×2 USB snapshot grid (`USB 0`–`5`) with port path & Face `A–F` / `Skip` dropdowns, duplicate-face validation, `Disable unassigned faces` checkbox, `Save assignment`.
+  - **Modal 08 (`RoiEditorDialog`, `920px`):** `Face A–F` selector, `Recapture (Space)`, `Add (A)`, `Copy (C)`, `Delete (D)`, `Zoom: Fit / 150%`, `68%` interactive `1280×800` SVG canvas with selectable/placeable elliptical ROIs, `32%` right hole inspector (`Placed`/`Unplaced`, live numeric `cx`/`cy`/`w`/`h`/`angle` controls, keyboard shortcuts), `Save ROIs`.
+  - **Modal 09 (`RuleEditorDialog`, `860px`):** `Add row`, `Remove row`, `Save/Load spreadsheet (.xlsx)`, editable 5-column `.NET DataGrid` (`Manual`, `Insert Rod`, `View`, `For Inspection`, `View`) + inline **Dry-Run Diff** confirmation before saving.
+- **Guards Before Proceeding to Page 4:** Port map exists + required job fields (`Prod order number`, `Operation number`, `Salary code`) populated + optional pre-flight missing-ROI warning.
+
+### Detailed Spec — Screen 05 (Page 4: Live Inspection Dashboard + Live Overlays & Modals)
+- **Layout:** `38px` Live Titlebar (Official Godrej SVG + hairline session badge `DALIA | PO-2026-019 | OP-040 | EMP-1042 | Sequential` + `Light | Dark` switch + Clock + Captions) → `42px` Live Command Toolbar (`Start`, `Stop`, `Pause`/`Resume`, `Override…`, `Voice: On/Off`, segmented `Grid 3×2 | Focus Active`, inline step progress bar, quiet `Start screen`) → Full-bleed 3-column workspace separated by `1px` splitters → `26px` Live Status Bar (`Running — 6/6 cameras streaming (5.0 fps) | config/DALIA | Log: logs/sessions/...`).
+- **Column 1 (`244px` ↔ `36px` rail):** Collapsible scrollable step checklist with PASS check, FAIL red tint, Godrej Purple active step highlight, and `[M]` manual step tags.
+- **Column 2 (`300px`):** `Prev` / `Step N of M` / `Next` nav, blue-accented `Insert laser into` block, amber-to-green `Expect light at` list, live verification state, `2.0 s` purple signal bar + `60 s` timeout countdown bar, and `PASS` / `FAIL` counters.
+- **Column 3 (Flex-1):** 6-camera optical viewport (`Face A–F`) supporting both **`Grid 3×2`** and **`Focus Active`** (promotes Insert + Expected Output faces on top, docks idle faces along bottom), semantic `2px` blue/amber/green tile borders, `USB X · Face Y` + `fps` badges, and overlaid elliptical hole ROIs.
+- **Attached Modals & Overlays:**
+  - `SessionBusyOverlay` (`380px`): `Opening cameras — Face X (n of 6)` determinate progress overlay.
+  - `ManualCheckDialog` (`420px`): Deliberately omits `✕` close button (`dashboard.py` invariant); operator must pick `Pass` or `Fail` (no timer).
+  - `OverrideDialog` (`400px`): Rule selector + `PASS`/`FAIL` radio + `Apply override`.
+  - `Inspection Summary & Report Dialog` (`560px`, Proposed Window A): Verdict banner, 4-field traceability summary, failed/overridden hole table, `Return to start`, `Export report (.csv)`, and `Inspect next unit` (keeps cameras warm).
+
+---
+
+## 5. Recommended Additional Windows & Pages (Standalone `.exe` Readiness)
+
+Because the app is being compiled into a standalone desktop `.exe` (where operators will no longer run terminal scripts or dig through raw folders), consider adding these **5 focused windows/modals** (all strictly optional—we can pick which ones to include):
+
+| # | Proposed Window / Modal | Why It Matters for a Standalone Desktop App | Where It Hooks In | Priority |
+|---|---|---|---|---|
+| **A** | **Inspection Summary & Report Dialog** | Right now, finishing step 74 only changes a text label. A dedicated completion dialog shows Prod Order, Op No., Salary Code, elapsed time, Pass/Fail/Override table, **Export CSV/PDF Report**, and a 1-click **Inspect Next Unit** button (re-using Prod Order / Op No. without rebooting cameras!). | Auto-opens on Page 4 when all steps complete | **High (Recommended)** |
+| **B** | **Session History & Audit Log Viewer** | Lets operators & QA supervisors browse past runs from `logs/sessions/`, search by `Prod Order` / `Op No.` / `Salary Code`, view pass/fail details, and open the session folder without leaving the app. | Quiet button in Status Bar or Titlebar menu (`Logs`) | **High (Recommended)** |
+| **C** | **Hardware & Camera Diagnostics Dialog** | Replaces CLI tools (`diagnose_cameras.py`, `show_camera_indices.py`) that disappear in a compiled `.exe`. Lets maintenance scan USB indices, check MJPG 1280×800 FPS, and test offline Voice TTS. | Accessible from Page 3 (`Camera Setup`) & Titlebar menu (only when cameras are closed) | **Medium-High** |
+| **D** | **Burr Warning / Borescope Confirmation Dialog** | Your backend (`logic_engine.py`, `logger.py`, `test_burr_detection.py`) already supports 3-state burr telemetry (`PASS` / `WARN` / `borescope_confirm`), but has no dedicated UI modal yet. | Triggered on Page 4 when a hole evaluates to `WARN` | **Medium (if burr check is enabled)** |
+| **E** | **Station Settings / Preferences Dialog** | Persists default theme (Light/Dark), Voice Assistant enabled/rate, step timeout (default 60s), and capture profile (`capture_profile.json`) via clean native controls instead of hand-editing JSON. | Gear icon / menu item in Titlebar | **Medium** |
+
+---
+
+## 6. Revision Log
+
+- **2026-12-07:** Created `layout.md`. Locked **Screen 01 (v4)** with official Godrej SVG (`assets/godrej-logo.svg`), matte Light/Dark enterprise desktop palette, Godrej Purple active-mode highlight + `1.022×` magnification, 4-step guided workflow bar, Optical Cell Face Map right pane, and documented full page/window connection map + 5 proposed standalone-app windows.
+- **2026-12-07:** Added **Screen 02 (Page 1: Sequential Setup)** + **Modal 10 (`AddManifoldDialog`)** to registry and detailed spec (`screen_02_sequential_setup_and_add_manifold.html`).
+- **2026-12-07:** Added **Screen 03 (Page 2: Manual Single-Rule Setup)** with compound-face rule cascade and Optical Rule Path Inspector (`screen_03_manual_setup.html`).
+- **2026-12-07:** Added **Screen 05 (Page 4: Live Inspection Dashboard)** + Live Header Variant + **Modals 11 (`SessionBusyOverlay`, `ManualCheckDialog`, `OverrideDialog`)** + Proposed **Inspection Summary Dialog** (`screen_05_live_dashboard_and_modals.html`).
+- **2026-12-07:** Added **Screen 04 (Page 3: Camera & ROI Setup)** + **Modals 07 (`Assign Camera Faces`), 08 (`Place Hole ROIs`), and 09 (`Hole Connections Editor` + Dry-Run Diff)** (`screen_04_camera_setup_and_modals.html`). Full core 11-screen/window UI suite now 100% designed and linked.
+- **2026-12-07:** Implemented full PyQt6 Light/Dark enterprise desktop UI across `src/ui_theme.py`, `src/dashboard.py`, `src/roi_editor.py`, `src/camera_worker.py`, `src/camera_setup_ui.py`, `src/rule_editor_ui.py`, `src/manifold_setup_ui.py`, `src/session_overlay.py`, and `src/main.py` (`mp.freeze_support()`, `InspectionSummaryDialog`, `Grid 3×2 | Focus Active`, bounded ROI dragging, live ghost placement preview, high-contrast dual-stroke ROIs + clamped label pills). Verified 45/45 tests passing (`tests/test_ui_revamp_e2e.py` + all legacy regression tests) and pushed to new branch `feat/ui-revamp-v2`.

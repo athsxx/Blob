@@ -1,4 +1,4 @@
-"""In-app freeze-and-drag hole ROI editor.
+"""In-app freeze-and-drag hole ROI editor (High-contrast Light/Dark PyQt6 workstation dialog).
 
 Setup (start screen): opens one USB camera at the capture-profile size, freezes
 a frame, then releases. Live workers must not be running.
@@ -19,14 +19,29 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 from PyQt6.QtCore import Qt, QRect, QPoint, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QImage, QKeyEvent, QMouseEvent, QPainter, QPen
+from PyQt6.QtGui import (
+    QBrush,
+    QColor,
+    QFont,
+    QFontMetrics,
+    QImage,
+    QKeyEvent,
+    QMouseEvent,
+    QPainter,
+    QPen,
+)
 from PyQt6.QtWidgets import (
     QComboBox,
     QDialog,
+    QFormLayout,
+    QFrame,
     QHBoxLayout,
     QLabel,
+    QListWidget,
+    QListWidgetItem,
     QMessageBox,
     QPushButton,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -40,6 +55,7 @@ from config_loader import (
     manifold_folder_for_label,
 )
 from session_overlay import SessionBusyOverlay
+from ui_theme import build_stylesheet, get_theme, make_svg_icon, theme_tokens
 
 SNAPSHOT_TIMEOUT_S = 5.0
 APPLY_TIMEOUT_S = 3.0
@@ -50,11 +66,18 @@ AXIS_STEP = 2.0
 ROTATE_STEP = 5.0
 MAX_INTEGER_SCALE = 3
 
-# Godrej light tokens — freeze overlay (UI is light; do not use dark GitHub hex)
-PAPER = QColor("#fafaf7")
-INK = QColor("#0f1216")
-PLUM = QColor("#810055")
-NAVY = QColor("#0e2742")
+# High-contrast CAD overlay palette (legible on both dark anodized metal & bright glare)
+CANVAS_BG = QColor("#14161A")
+HALO_DARK = QColor(10, 14, 20, 225)
+ROI_IDLE_STROKE = QColor("#38BDF8")       # Crisp cyan-steel on dark metal
+ROI_SEL_STROKE = QColor("#E85DB2")        # Bright Godrej magenta-purple selected
+ROI_SEL_FILL = QColor(232, 93, 178, 42)   # Translucent interior highlight
+ROI_GHOST_STROKE = QColor("#F472B6")      # Dashed placement preview
+PILL_IDLE_BG = QColor(17, 24, 39, 220)
+PILL_IDLE_TEXT = QColor("#F8FAFC")
+PILL_SEL_BG = QColor(129, 0, 85, 240)     # Solid Godrej Purple pill
+PILL_SEL_BORDER = QColor("#F4A6D6")
+PILL_SEL_TEXT = QColor("#FFFFFF")
 
 
 def grab_setup_snapshot(usb_index: int, config_dir: str, process_events=None):
@@ -184,7 +207,7 @@ def _inside_ellipse(e: Dict[str, Any], x: float, y: float, pad: float = 1.2) -> 
 
 
 class RoiCanvas(QWidget):
-    """Freeze canvas: mouse selects/moves; keyboard sizes and rotates (calibrate.py)."""
+    """Freeze canvas: bounded drag/move, live placement ghost, dual-stroke high-contrast ROIs & label pills."""
 
     edited = pyqtSignal()
     holes_changed = pyqtSignal()
@@ -207,6 +230,7 @@ class RoiCanvas(QWidget):
         self.place_name: Optional[str] = None
         self.busy = False
         self.cursor_xy: Tuple[float, float] = (0.0, 0.0)
+        self._cursor_in_image = False
 
     def set_frame(self, frame: np.ndarray) -> None:
         self._img_h, self._img_w = frame.shape[:2]
@@ -215,7 +239,6 @@ class RoiCanvas(QWidget):
         self.update()
 
     def _fit_scale(self) -> float:
-        """Fit the whole freeze in the widget. Same full picture the live tile shows."""
         wr = max(self.width(), 1)
         hr = max(self.height(), 1)
         sx = wr / float(max(self._img_w, 1))
@@ -243,6 +266,11 @@ class RoiCanvas(QWidget):
             return None
         return x, y
 
+    def _clamp_xy(self, x: float, y: float) -> Tuple[float, float]:
+        cx = max(0.0, min(float(max(self._img_w - 1, 0)), float(x)))
+        cy = max(0.0, min(float(max(self._img_h - 1, 0)), float(y)))
+        return cx, cy
+
     def selected_ellipse(self) -> Optional[Dict[str, Any]]:
         if 0 <= self.selected < len(self.ellipses):
             return self.ellipses[self.selected]
@@ -250,14 +278,15 @@ class RoiCanvas(QWidget):
 
     def paintEvent(self, event) -> None:  # noqa: ARG002
         p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         try:
-            p.fillRect(self.rect(), PAPER)
+            p.fillRect(self.rect(), CANVAS_BG)
             rect = self._dest_rect()
             if self._image is not None and rect.isValid():
                 p.drawImage(rect, self._image)
             if self._image is None:
-                p.setPen(INK)
-                p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Waiting for snapshot")
+                p.setPen(QColor("#9DA3AE"))
+                p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Waiting for camera snapshot…")
                 return
             scale = float(self._fit_scale())
 
@@ -267,40 +296,124 @@ class RoiCanvas(QWidget):
                     rect.y() + int(round(float(y) * scale)),
                 )
 
+            # Paint unselected ellipses first, then selected on top so selected pill/stroke is never occluded
             for i, e in enumerate(self.ellipses):
+                if i == self.selected:
+                    continue
                 try:
-                    self._paint_ellipse(p, e, i == self.selected, scale, map_pt)
+                    self._paint_ellipse(p, e, False, scale, map_pt, rect)
                 except Exception:
                     continue
+            if 0 <= self.selected < len(self.ellipses):
+                try:
+                    self._paint_ellipse(p, self.ellipses[self.selected], True, scale, map_pt, rect)
+                except Exception:
+                    pass
+
+            # Live ghost placement preview when placing a new hole
+            if self.place_name and self._cursor_in_image:
+                gx, gy = self.cursor_xy
+                ghost = {"name": self.place_name, "cx": gx, "cy": gy, "w": DEFAULT_AXIS, "h": DEFAULT_AXIS, "angle": 0.0}
+                self._paint_ghost(p, ghost, scale, map_pt, rect)
         except Exception:
             return
         finally:
             p.end()
 
-    def _paint_ellipse(self, p, e, selected, scale, map_pt) -> None:
-        color = PLUM if selected else NAVY
-        pen = QPen(color)
-        pen.setWidth(3 if selected else 2)
-        p.setPen(pen)
-        p.setBrush(Qt.BrushStyle.NoBrush)
+    def _paint_label_pill(
+        self,
+        p: QPainter,
+        text: str,
+        center: QPoint,
+        lift_px: float,
+        selected: bool,
+        bounds: QRect,
+    ) -> None:
+        if not text:
+            return
+        font = QFont("Segoe UI", 9, QFont.Weight.Bold if selected else QFont.Weight.DemiBold)
+        p.setFont(font)
+        fm = QFontMetrics(font)
+        tw = fm.horizontalAdvance(text)
+        th = fm.height()
+        pad_x, pad_y = 6, 2
+        pill_w = tw + pad_x * 2
+        pill_h = th + pad_y * 2
+
+        px = center.x() - pill_w // 2
+        py = center.y() - int(round(lift_px)) - pill_h - 6
+        if py < bounds.top() + 2:
+            py = center.y() + int(round(lift_px)) + 6
+        px = max(bounds.left() + 2, min(px, bounds.right() - pill_w - 2))
+        py = max(bounds.top() + 2, min(py, bounds.bottom() - pill_h - 2))
+
+        pill_rect = QRect(px, py, pill_w, pill_h)
+        bg = PILL_SEL_BG if selected else PILL_IDLE_BG
+        border = PILL_SEL_BORDER if selected else ROI_IDLE_STROKE
+        fg = PILL_SEL_TEXT if selected else PILL_IDLE_TEXT
+
+        p.setBrush(QBrush(bg))
+        p.setPen(QPen(border, 1.2 if selected else 1.0))
+        p.drawRoundedRect(pill_rect, 3, 3)
+        p.setPen(QPen(fg))
+        p.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, text)
+
+    def _paint_ellipse(self, p: QPainter, e: Dict[str, Any], selected: bool, scale: float, map_pt, bounds: QRect) -> None:
         center = map_pt(float(e["cx"]), float(e["cy"]))
+        rx = max(3, int(round(float(e["w"]) * scale)))
+        ry = max(3, int(round(float(e["h"]) * scale)))
+        ang = float(e.get("angle", 0) or 0)
+
         p.save()
         try:
             p.translate(center)
-            p.rotate(float(e.get("angle", 0) or 0))
-            p.drawEllipse(
-                QPoint(0, 0),
-                max(2, int(round(float(e["w"]) * scale))),
-                max(2, int(round(float(e["h"]) * scale))),
-            )
+            p.rotate(ang)
+
+            # Dark outer contrast halo for legibility over specular glare
+            p.setBrush(QBrush(ROI_SEL_FILL) if selected else Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(HALO_DARK, 5 if selected else 4))
+            p.drawEllipse(QPoint(0, 0), rx, ry)
+
+            # Crisp primary stroke
+            stroke = ROI_SEL_STROKE if selected else ROI_IDLE_STROKE
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(stroke, 2.6 if selected else 1.8))
+            p.drawEllipse(QPoint(0, 0), rx, ry)
+
+            # Center crosshair + cardinal handles on selected ROI
+            if selected:
+                p.setPen(QPen(PILL_SEL_BORDER, 1.2))
+                p.drawLine(-5, 0, 5, 0)
+                p.drawLine(0, -5, 0, 5)
+                p.setBrush(QBrush(QColor("#FFFFFF")))
+                p.setPen(QPen(HALO_DARK, 1.0))
+                for hx, hy in ((rx, 0), (-rx, 0), (0, ry), (0, -ry)):
+                    p.drawRect(hx - 2, hy - 2, 5, 5)
+            else:
+                p.setBrush(QBrush(stroke))
+                p.setPen(QPen(HALO_DARK, 1.0))
+                p.drawEllipse(QPoint(0, 0), 3, 3)
         finally:
             p.restore()
-        p.setBrush(PLUM if selected else NAVY)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.drawEllipse(center, 3, 3)
-        p.setPen(INK)
+
         lift = max(float(e["w"]), float(e["h"])) * scale
-        p.drawText(center.x() - 10, center.y() - int(lift) - 8, str(e.get("name") or ""))
+        self._paint_label_pill(p, str(e.get("name") or ""), center, lift, selected, bounds)
+
+    def _paint_ghost(self, p: QPainter, e: Dict[str, Any], scale: float, map_pt, bounds: QRect) -> None:
+        center = map_pt(float(e["cx"]), float(e["cy"]))
+        rx = max(3, int(round(float(e["w"]) * scale)))
+        ry = max(3, int(round(float(e["h"]) * scale)))
+        p.save()
+        try:
+            pen = QPen(ROI_GHOST_STROKE, 2.0, Qt.PenStyle.DashLine)
+            p.setPen(pen)
+            p.setBrush(QBrush(QColor(244, 114, 182, 28)))
+            p.drawEllipse(center, rx, ry)
+            p.drawLine(center.x() - 7, center.y(), center.x() + 7, center.y())
+            p.drawLine(center.x(), center.y() - 7, center.x(), center.y() + 7)
+        finally:
+            p.restore()
+        self._paint_label_pill(p, f"Click to place: {e['name']}", center, max(rx, ry), True, bounds)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() != Qt.MouseButton.LeftButton:
@@ -316,7 +429,7 @@ class RoiCanvas(QWidget):
             self.edited.emit()
             self.update()
             return
-        x, y = img
+        x, y = self._clamp_xy(*img)
         self.cursor_xy = (x, y)
         if self.place_name:
             self.ellipses.append({
@@ -329,6 +442,7 @@ class RoiCanvas(QWidget):
             })
             self.selected = len(self.ellipses) - 1
             self.place_name = None
+            self.unsetCursor()
             self.holes_changed.emit()
             self.edited.emit()
             self.update()
@@ -338,6 +452,7 @@ class RoiCanvas(QWidget):
                 self.selected = i
                 self._drag = "move"
                 self._grab = (x - self.ellipses[i]["cx"], y - self.ellipses[i]["cy"])
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
                 self.edited.emit()
                 self.update()
                 return
@@ -347,21 +462,37 @@ class RoiCanvas(QWidget):
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         img = self._to_image(event.position().toPoint())
+        self._cursor_in_image = img is not None
         if img is not None:
             self.cursor_xy = img
-        if self.busy or self._drag != "move" or self.selected < 0:
+        if self.busy:
             return
-        if img is None:
+        if self._drag == "move" and self.selected >= 0:
+            if img is None:
+                return
+            x, y = img
+            e = self.ellipses[self.selected]
+            cx, cy = self._clamp_xy(x - self._grab[0], y - self._grab[1])
+            e["cx"] = cx
+            e["cy"] = cy
+            self.edited.emit()
+            self.update()
             return
-        x, y = img
-        e = self.ellipses[self.selected]
-        e["cx"] = x - self._grab[0]
-        e["cy"] = y - self._grab[1]
-        self.edited.emit()
-        self.update()
+        if self.place_name:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+            self.update()
+            return
+        if img is not None and any(_inside_ellipse(el, img[0], img[1]) for el in self.ellipses):
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+        else:
+            self.unsetCursor()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: ARG002
         self._drag = None
+        if self.place_name:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+        else:
+            self.unsetCursor()
 
     def _nudge_axis(self, axis: str, delta: float) -> None:
         e = self.selected_ellipse()
@@ -375,7 +506,15 @@ class RoiCanvas(QWidget):
         e = self.selected_ellipse()
         if e is None:
             return
-        e["angle"] = float(e.get("angle", 0) or 0) + delta
+        e["angle"] = (float(e.get("angle", 0) or 0) + delta) % 360.0
+        self.edited.emit()
+        self.update()
+
+    def _nudge_pos(self, dx: float, dy: float) -> None:
+        e = self.selected_ellipse()
+        if e is None:
+            return
+        e["cx"], e["cy"] = self._clamp_xy(float(e["cx"]) + dx, float(e["cy"]) + dy)
         self.edited.emit()
         self.update()
 
@@ -393,6 +532,24 @@ class RoiCanvas(QWidget):
             super().keyPressEvent(event)
             return
         key = event.key()
+        mods = event.modifiers()
+        if mods & Qt.KeyboardModifier.ShiftModifier:
+            if key == Qt.Key.Key_Left:
+                self._nudge_pos(-1.0, 0.0)
+                event.accept()
+                return
+            if key == Qt.Key.Key_Right:
+                self._nudge_pos(1.0, 0.0)
+                event.accept()
+                return
+            if key == Qt.Key.Key_Up:
+                self._nudge_pos(0.0, -1.0)
+                event.accept()
+                return
+            if key == Qt.Key.Key_Down:
+                self._nudge_pos(0.0, 1.0)
+                event.accept()
+                return
         if key in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
             self._nudge_axis("w", AXIS_STEP)
         elif key in (Qt.Key.Key_Minus, Qt.Key.Key_Underscore):
@@ -414,6 +571,10 @@ class RoiCanvas(QWidget):
             self._delete_selected()
         elif key == Qt.Key.Key_Space:
             self.recapture_requested.emit()
+        elif key == Qt.Key.Key_Escape and self.place_name:
+            self.place_name = None
+            self.unsetCursor()
+            self.update()
         else:
             super().keyPressEvent(event)
             return
@@ -461,6 +622,7 @@ class RoiEditorDialog(QDialog):
         stylesheet: str = "",
         parent=None,
         setup_mode: bool = False,
+        initial_face: Optional[str] = None,
     ):
         super().__init__(parent)
         self._manifold = manifold
@@ -470,29 +632,36 @@ class RoiEditorDialog(QDialog):
         self._snap_q = snapshot_queue
         self._setup_mode = bool(setup_mode) or not self._comm
         self._busy_flag = False
-        self._frame_size = (320, 240)
+        self._syncing_spins = False
+        self._frame_size = (1280, 800)
         self._subdir = manifold_data_subdirectory(manifold, config_dir)
         folder = manifold_folder_for_label(manifold, config_dir) or self._subdir
         self._rules = load_rules(os.path.join(config_dir, folder, "connectivity_rules.json"))
 
-        self.setWindowTitle("Edit hole ROIs")
-        self.resize(1240, 720)
-        if stylesheet:
-            self.setStyleSheet(stylesheet)
+        self.setWindowTitle(f"Place hole ROIs — {manifold}")
+        self.resize(1280, 760)
+        self.setStyleSheet(stylesheet or build_stylesheet(get_theme()))
+        c = theme_tokens()
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 16, 16, 16)
-        root.setSpacing(12)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
 
-        tools = QHBoxLayout()
+        # Top Tool Bar (Matches Screen 04 Modal 08)
+        tool_bar = QFrame()
+        tool_bar.setObjectName("controlBar")
+        tools = QHBoxLayout(tool_bar)
+        tools.setContentsMargins(14, 8, 14, 8)
+        tools.setSpacing(8)
+
         tools.addWidget(QLabel("Face"))
         self.face_combo = QComboBox()
         self.face_combo.setObjectName("pageCombo")
         self.face_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         enabled = {
-            str(c.get("face", "")).upper()
-            for c in cameras
-            if c.get("enabled", True) and c.get("face")
+            str(cam.get("face", "")).upper()
+            for cam in cameras
+            if cam.get("enabled", True) and cam.get("face")
         }
         for letter in FACE_ORDER:
             if letter not in enabled:
@@ -502,7 +671,11 @@ class RoiEditorDialog(QDialog):
             if self._setup_mode and self._usb_index(letter) is None:
                 continue
             n_holes = len(hole_ids_for_face(self._rules, letter))
-            self.face_combo.addItem(f"Face {letter}  ({n_holes} rule holes)", userData=letter)
+            self.face_combo.addItem(f"Face {letter}  ({n_holes} holes)", userData=letter)
+        if initial_face:
+            idx = self.face_combo.findData(str(initial_face).upper())
+            if idx >= 0:
+                self.face_combo.setCurrentIndex(idx)
         tools.addWidget(self.face_combo)
 
         tools.addWidget(QLabel("Hole"))
@@ -512,30 +685,42 @@ class RoiEditorDialog(QDialog):
         tools.addWidget(self.hole_combo, stretch=1)
 
         self.btn_place = QPushButton("Place on image")
+        self.btn_place.setIcon(make_svg_icon("plus", c["ink"], 14))
         self.btn_place.setObjectName("pageSecondary")
         self.btn_place.clicked.connect(self._on_place)
-        self.btn_delete = QPushButton("Delete selected")
+
+        self.btn_copy = QPushButton("Copy (C)")
+        self.btn_copy.setIcon(make_svg_icon("copy", c["ink"], 14))
+        self.btn_copy.setObjectName("pageSecondary")
+        self.btn_copy.clicked.connect(self._on_copy)
+
+        self.btn_delete = QPushButton("Delete (D)")
+        self.btn_delete.setIcon(make_svg_icon("trash", c["ink"], 14))
         self.btn_delete.setObjectName("pageSecondary")
         self.btn_delete.clicked.connect(self._on_delete)
-        self.btn_save = QPushButton("Save")
-        self.btn_save.setObjectName("pagePrimary")
-        self.btn_save.clicked.connect(self._on_save)
-        self.btn_close = QPushButton("Close")
-        self.btn_close.setObjectName("pageGhost")
-        self.btn_close.clicked.connect(self.reject)
-        for b in (self.btn_place, self.btn_delete, self.btn_save, self.btn_close):
+
+        self.btn_recapture = QPushButton("Recapture")
+        self.btn_recapture.setIcon(make_svg_icon("refresh", c["ink"], 14))
+        self.btn_recapture.setObjectName("pageSecondary")
+        self.btn_recapture.clicked.connect(self._on_recapture)
+
+        for b in (self.btn_place, self.btn_copy, self.btn_delete, self.btn_recapture):
             b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             b.setAutoDefault(False)
             b.setDefault(False)
             tools.addWidget(b)
-        root.addLayout(tools)
+        root.addWidget(tool_bar)
 
-        self.status = QLabel("Capturing snapshot…")
-        self.status.setObjectName("pageMeta")
-        root.addWidget(self.status)
-        self.readout = QLabel("No selection")
-        self.readout.setObjectName("pageMeta")
-        root.addWidget(self.readout)
+        # Edge-to-Edge Split Body: Canvas Left (68%) + Inspector Right (32%)
+        body = QWidget()
+        picture = QHBoxLayout(body)
+        picture.setContentsMargins(0, 0, 0, 0)
+        picture.setSpacing(0)
+
+        canvas_wrap = QWidget()
+        cwl = QVBoxLayout(canvas_wrap)
+        cwl.setContentsMargins(0, 0, 0, 0)
+        cwl.setSpacing(0)
 
         self.canvas = RoiCanvas(self)
         self.canvas.edited.connect(self._update_readout)
@@ -543,29 +728,99 @@ class RoiEditorDialog(QDialog):
         self.canvas.add_at_cursor.connect(self._on_add_at_cursor)
         self.canvas.copy_requested.connect(self._on_copy)
         self.canvas.recapture_requested.connect(self._on_recapture)
+        cwl.addWidget(self.canvas, stretch=1)
+
+        info_strip = QFrame()
+        info_strip.setObjectName("statusBar")
+        isl = QHBoxLayout(info_strip)
+        isl.setContentsMargins(12, 4, 12, 4)
+        self.status = QLabel("Capturing snapshot…")
+        self.status.setObjectName("statusBarText")
+        self.readout = QLabel("No selection")
+        self.readout.setObjectName("statusBarMono")
+        isl.addWidget(self.status, stretch=1)
+        isl.addWidget(self.readout)
+        cwl.addWidget(info_strip)
+        picture.addWidget(canvas_wrap, stretch=1)
+
+        # Right Inspector Pane (300px)
+        inspector = QFrame()
+        inspector.setObjectName("rightPane")
+        inspector.setFixedWidth(300)
+        il = QVBoxLayout(inspector)
+        il.setContentsMargins(14, 12, 14, 12)
+        il.setSpacing(10)
+
+        hl_title = QLabel("Rule holes on this face")
+        hl_title.setObjectName("paneTitle")
+        il.addWidget(hl_title)
+
+        hl_hint = QLabel("Click a placed hole to select it, or an unplaced hole to drop it on the frame.")
+        hl_hint.setObjectName("pageMeta")
+        hl_hint.setWordWrap(True)
+        il.addWidget(hl_hint)
+
+        self.hole_list = QListWidget()
+        self.hole_list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.hole_list.itemClicked.connect(self._on_hole_list_clicked)
+        il.addWidget(self.hole_list, stretch=1)
+
+        # Numeric Geometry Properties
+        geo_title = QLabel("Selected ROI geometry")
+        geo_title.setObjectName("paneTitle")
+        il.addWidget(geo_title)
+
+        geo_form = QFormLayout()
+        geo_form.setSpacing(6)
+        self.spin_cx = QSpinBox(); self.spin_cx.setRange(0, 4096)
+        self.spin_cy = QSpinBox(); self.spin_cy.setRange(0, 4096)
+        self.spin_w = QSpinBox(); self.spin_w.setRange(int(MIN_AXIS), 1000)
+        self.spin_h = QSpinBox(); self.spin_h.setRange(int(MIN_AXIS), 1000)
+        self.spin_angle = QSpinBox(); self.spin_angle.setRange(-360, 360)
+        for sp in (self.spin_cx, self.spin_cy, self.spin_w, self.spin_h, self.spin_angle):
+            sp.setEnabled(False)
+            sp.valueChanged.connect(self._on_geometry_spin_changed)
+        geo_form.addRow("Center X", self.spin_cx)
+        geo_form.addRow("Center Y", self.spin_cy)
+        geo_form.addRow("Radius W", self.spin_w)
+        geo_form.addRow("Radius H", self.spin_h)
+        geo_form.addRow("Angle (°)", self.spin_angle)
+        il.addLayout(geo_form)
 
         keys = QLabel(
-            "Click the freeze first so keys work.\n\n"
-            "Click to drop or move\n"
-            "+ / −  width\n"
-            "[ / ]  height\n"
-            "Arrows  rotate\n"
-            "a  add\n"
-            "c  copy\n"
-            "d  delete\n"
-            "SPACE  recapture\n\n"
-            "Hole names come from the rule list."
+            "Keys (click image first): +/- width · [ ] height · "
+            "Left/Right rotate · Shift+Arrows nudge 1px · "
+            "A add · C copy · D delete · Space recapture"
         )
-        keys.setObjectName("pageHint")
+        keys.setObjectName("pageMeta")
         keys.setWordWrap(True)
-        keys.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        keys.setFixedWidth(240)
+        il.addWidget(keys)
 
-        picture = QHBoxLayout()
-        picture.setSpacing(12)
-        picture.addWidget(self.canvas, stretch=1)
-        picture.addWidget(keys)
-        root.addLayout(picture, stretch=1)
+        picture.addWidget(inspector)
+        root.addWidget(body, stretch=1)
+
+        # Anchored Modal Footer Bar
+        footer = QFrame()
+        footer.setObjectName("wizardFooter")
+        fl = QHBoxLayout(footer)
+        fl.setContentsMargins(16, 10, 16, 10)
+        fl.setSpacing(10)
+        legend = QLabel("Cyan: idle ROI   ·   Purple: selected ROI (with 4 resize markers)   ·   Dashed: placing")
+        legend.setObjectName("pageMeta")
+        fl.addWidget(legend, stretch=1)
+
+        self.btn_close = QPushButton("Close")
+        self.btn_close.setObjectName("pageSecondary")
+        self.btn_close.clicked.connect(self.reject)
+        self.btn_save = QPushButton("Save ROIs")
+        self.btn_save.setObjectName("pagePrimary")
+        self.btn_save.clicked.connect(self._on_save)
+        for b in (self.btn_close, self.btn_save):
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            b.setAutoDefault(False)
+            b.setDefault(False)
+            fl.addWidget(b)
+        root.addWidget(footer)
 
         self._overlay = SessionBusyOverlay(self)
         self.face_combo.currentIndexChanged.connect(self._on_face_changed)
@@ -600,7 +855,7 @@ class RoiEditorDialog(QDialog):
     def _set_busy(self, on: bool, title: str = "", detail: str = "") -> None:
         self._busy_flag = on
         self.canvas.busy = on
-        for w in (self.face_combo, self.hole_combo, self.btn_place, self.btn_delete, self.btn_save):
+        for w in (self.face_combo, self.hole_combo, self.btn_place, self.btn_copy, self.btn_delete, self.btn_recapture, self.btn_save):
             w.setEnabled(not on)
         if on:
             self._overlay.show_message(title, detail)
@@ -615,15 +870,45 @@ class RoiEditorDialog(QDialog):
             canonical_hole_key = lambda x: str(x or "").strip().upper()
         used = {e["name"] for e in self.canvas.ellipses}
         used_keys = {canonical_hole_key(u) for u in used if canonical_hole_key(u)}
+        c = theme_tokens()
         self.hole_combo.clear()
+        self.hole_list.clear()
         names = hole_ids_for_face(self._rules, face)
         if not names:
             self.hole_combo.addItem("(no rule holes for this face)", userData="")
             return
         for name in names:
             is_placed = name in used or (canonical_hole_key(name) in used_keys)
-            suffix = " — ✓ placed" if is_placed else " — ⚠ missing"
+            suffix = " — Placed" if is_placed else " — Missing"
             self.hole_combo.addItem(f"{name}{suffix}", userData=name)
+            item = QListWidgetItem(f"{name}   ({'Placed' if is_placed else 'Unplaced'})")
+            item.setData(Qt.ItemDataRole.UserRole, name)
+            item.setIcon(make_svg_icon("check" if is_placed else "alert", c["pass"] if is_placed else c["warn"], 13))
+            self.hole_list.addItem(item)
+
+    def _on_hole_list_clicked(self, item: QListWidgetItem) -> None:
+        if self._busy_flag:
+            return
+        name = str(item.data(Qt.ItemDataRole.UserRole) or "").strip()
+        if not name:
+            return
+        idx_combo = self.hole_combo.findData(name)
+        if idx_combo >= 0:
+            self.hole_combo.setCurrentIndex(idx_combo)
+        self._on_place()
+
+    def _on_geometry_spin_changed(self) -> None:
+        if self._syncing_spins or self._busy_flag:
+            return
+        e = self.canvas.selected_ellipse()
+        if e is None:
+            return
+        e["cx"], e["cy"] = self.canvas._clamp_xy(self.spin_cx.value(), self.spin_cy.value())
+        e["w"] = float(max(MIN_AXIS, self.spin_w.value()))
+        e["h"] = float(max(MIN_AXIS, self.spin_h.value()))
+        e["angle"] = float(self.spin_angle.value())
+        self.canvas.update()
+        self._update_readout(sync_spins=False)
 
     def _on_face_changed(self) -> None:
         if self._busy_flag:
@@ -731,17 +1016,27 @@ class RoiEditorDialog(QDialog):
         if not name:
             QMessageBox.information(self, "Edit hole ROIs", "Pick a hole name from the rule list.")
             return
-        existing = next((i for i, e in enumerate(self.canvas.ellipses) if e["name"] == name), -1)
+        try:
+            from connectivity_rules_io import canonical_hole_key
+        except ImportError:
+            canonical_hole_key = lambda x: str(x or "").strip().upper()
+        key = canonical_hole_key(name)
+        existing = next(
+            (i for i, e in enumerate(self.canvas.ellipses) if e["name"] == name or (key and canonical_hole_key(e["name"]) == key)),
+            -1,
+        )
         if existing >= 0:
             self.canvas.selected = existing
             self.canvas.place_name = None
-            self.status.setText(f"{name} is already on this face — click and move it onto the hole.")
+            self.canvas.unsetCursor()
+            self.status.setText(f"{name} is already placed — drag it onto the hole or adjust geometry.")
             self._update_readout()
             self.canvas.update()
             self.canvas.setFocus(Qt.FocusReason.OtherFocusReason)
             return
         self.canvas.place_name = name
-        self.status.setText(f"Click the hole on the image to place {name} (~40×40). Then use keys to size.")
+        self.canvas.setCursor(Qt.CursorShape.CrossCursor)
+        self.status.setText(f"Click on the image to place {name} (~40×40). Esc cancels.")
         self.canvas.update()
         self.canvas.setFocus(Qt.FocusReason.OtherFocusReason)
 
@@ -772,19 +1067,21 @@ class RoiEditorDialog(QDialog):
                 self.canvas.update()
                 return
             name = unused[0]
+        cx, cy = self.canvas._clamp_xy(x, y)
         self.canvas.ellipses.append({
             "name": name,
-            "cx": x,
-            "cy": y,
+            "cx": cx,
+            "cy": cy,
             "w": DEFAULT_AXIS,
             "h": DEFAULT_AXIS,
             "angle": 0.0,
         })
         self.canvas.selected = len(self.canvas.ellipses) - 1
         self.canvas.place_name = None
+        self.canvas.unsetCursor()
         self._refresh_hole_combo(self._current_face())
         self.status.setText(
-            f"Placed {name}. Click to move; +/- width; [ ] height; arrows rotate."
+            f"Placed {name}. Drag to move; +/- width; [ ] height; arrows rotate."
         )
         self._update_readout()
         self.canvas.update()
@@ -797,10 +1094,11 @@ class RoiEditorDialog(QDialog):
             self.status.setText("Cannot copy — every rule hole on this face is already placed.")
             return
         e = self.canvas.ellipses[self.canvas.selected]
+        cx, cy = self.canvas._clamp_xy(float(e["cx"]) + 20.0, float(e["cy"]) + 20.0)
         self.canvas.ellipses.append({
             "name": unused[0],
-            "cx": float(e["cx"]) + 20.0,
-            "cy": float(e["cy"]) + 20.0,
+            "cx": cx,
+            "cy": cy,
             "w": float(e["w"]),
             "h": float(e["h"]),
             "angle": float(e.get("angle", 0) or 0),
@@ -816,15 +1114,34 @@ class RoiEditorDialog(QDialog):
             return
         self._capture_current_face(keep_ellipses=True)
 
-    def _update_readout(self) -> None:
+    def _update_readout(self, sync_spins: bool = True) -> None:
         e = self.canvas.selected_ellipse()
         if e is None:
-            self.readout.setText("No selection  ·  click the image for keyboard size/rotate")
+            self.readout.setText("No selection")
+            if sync_spins:
+                self._syncing_spins = True
+                for sp in (self.spin_cx, self.spin_cy, self.spin_w, self.spin_h, self.spin_angle):
+                    sp.setEnabled(False)
+                self._syncing_spins = False
             return
-        self.readout.setText(
-            f"{e.get('name') or '?'}  w={int(round(float(e['w'])))}  "
-            f"h={int(round(float(e['h'])))}  angle={int(round(float(e.get('angle', 0) or 0)))}°"
-        )
+        cx = int(round(float(e["cx"])))
+        cy = int(round(float(e["cy"])))
+        w = int(round(float(e["w"])))
+        h = int(round(float(e["h"])))
+        ang = int(round(float(e.get("angle", 0) or 0)))
+        self.readout.setText(f"{e.get('name') or '?'}   ({cx}, {cy})   w={w}  h={h}  {ang}°")
+        if sync_spins:
+            self._syncing_spins = True
+            for sp, val in (
+                (self.spin_cx, cx),
+                (self.spin_cy, cy),
+                (self.spin_w, w),
+                (self.spin_h, h),
+                (self.spin_angle, ang),
+            ):
+                sp.setEnabled(True)
+                sp.setValue(val)
+            self._syncing_spins = False
 
     def _on_delete(self) -> None:
         if self._busy_flag or self.canvas.selected < 0:
@@ -859,7 +1176,7 @@ class RoiEditorDialog(QDialog):
                 "ROIs saved",
                 f"Saved {len(self.canvas.ellipses)} hole(s) for Face {face}.\n"
                 f"{path}\n\n"
-                "Start Sequential when you are ready. Inspection will open cameras and load these holes.",
+                "Start inspection when ready. Workers will load these hole ROIs.",
             )
             return
         try:

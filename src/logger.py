@@ -3,8 +3,8 @@ Logging Module
 
 Organized per-session inspection logging + master append-only CSV report + system events.
 Each InspectionLogger session (one per inspection run / process) creates its own isolated
-folder under `logs/sessions/<YYYY-MM-DD>_S<NNN>_<ItemCode>_<ProductionNo>/` containing:
-- `session_info.json`   (Operator metadata: ItemCode, ProductionNumber, SalaryCode, Manifold, Mode, timestamps, PASS/FAIL summary)
+folder under `logs/sessions/<YYYY-MM-DD>_S<NNN>_<ProdOrderNumber>_<OperationNumber>/` containing:
+- `session_info.json`   (Operator metadata: ProdOrderNumber, OperationNumber, SalaryCode, Manifold, Mode, timestamps, PASS/FAIL summary)
 - `inspection_log.csv`  (That session's individual hole pass/fail report)
 - `system.log`          (Session-specific system events)
 while also appending to the master `logs/inspection_report.csv` for historical roll-ups.
@@ -25,6 +25,7 @@ SESSIONS_SUBDIR = "sessions"
 REPORT_NAME = "inspection_report.csv"
 SESSION_REPORT_NAME = "inspection_log.csv"
 SESSION_META_NAME = "session_info.json"
+SESSION_BURR_LOG_NAME = "burr_telemetry.jsonl"
 SESSION_SEQ_NAME = "session_seq.json"
 DATE_FMT = "%Y-%m-%d"
 ENGLISH_DAYS = (
@@ -41,8 +42,8 @@ CSV_COLUMNS = [
     "Day",
     "Time",
     "Session",
-    "ItemCode",
-    "ProductionNumber",
+    "ProdOrderNumber",
+    "OperationNumber",
     "SalaryCode",
     "Manifold",
     "Mode",
@@ -110,8 +111,8 @@ class InspectionLogger:
         self.started_at = datetime.now()
         self.session_id = _next_session(self.log_dir)
         self._meta: Dict[str, str] = {
-            "item_code": "",
-            "production_number": "",
+            "prod_order_number": "",
+            "operation_number": "",
             "salary_code": "",
             "manifold": "",
             "mode": "",
@@ -123,6 +124,7 @@ class InspectionLogger:
 
         self._pass_count = 0
         self._fail_count = 0
+        self._warn_count = 0
 
         # Dedicated per-session directory: logs/sessions/YYYY-MM-DD_HHMMSS_S001/
         sessions_root = os.path.join(self.log_dir, SESSIONS_SUBDIR)
@@ -132,6 +134,7 @@ class InspectionLogger:
         os.makedirs(self.session_dir, exist_ok=True)
         self.session_csv_path = os.path.join(self.session_dir, SESSION_REPORT_NAME)
         self.session_meta_path = os.path.join(self.session_dir, SESSION_META_NAME)
+        self.session_burr_log_path = os.path.join(self.session_dir, SESSION_BURR_LOG_NAME)
         self.session_sys_log_path = os.path.join(self.session_dir, "system.log")
 
         self.log_queue: queue.Queue = queue.Queue()
@@ -177,25 +180,25 @@ class InspectionLogger:
     def _build_session_folder_name(self) -> str:
         stamp = self.started_at.strftime("%Y-%m-%d_%H%M%S")
         parts = [stamp, f"S{self.session_id:03d}"]
-        item_slug = _safe_slug(self._meta.get("item_code", ""))
-        prod_slug = _safe_slug(self._meta.get("production_number", ""))
-        if item_slug:
-            parts.append(item_slug)
-        if prod_slug:
-            parts.append(prod_slug)
+        po_slug = _safe_slug(self._meta.get("prod_order_number", ""))
+        op_slug = _safe_slug(self._meta.get("operation_number", ""))
+        if po_slug:
+            parts.append(po_slug)
+        if op_slug:
+            parts.append(op_slug)
         return "_".join(parts)
 
     def set_session_metadata(
         self,
-        item_code: str = "",
-        production_number: str = "",
+        prod_order_number: str = "",
+        operation_number: str = "",
         salary_code: str = "",
         manifold: str = "",
         mode: str = "",
     ) -> None:
         """Update session metadata once operator fills in Job/Operator details on setup screen."""
-        self._meta["item_code"] = str(item_code or "").strip()
-        self._meta["production_number"] = str(production_number or "").strip()
+        self._meta["prod_order_number"] = str(prod_order_number or "").strip()
+        self._meta["operation_number"] = str(operation_number or "").strip()
         self._meta["salary_code"] = str(salary_code or "").strip()
         if manifold:
             self._meta["manifold"] = str(manifold).strip()
@@ -205,8 +208,8 @@ class InspectionLogger:
         self.log_system(
             "INFO",
             f"Session {self.session_id} metadata: "
-            f"ItemCode={self._meta['item_code']!r} "
-            f"ProductionNumber={self._meta['production_number']!r} "
+            f"ProdOrderNumber={self._meta['prod_order_number']!r} "
+            f"OperationNumber={self._meta['operation_number']!r} "
             f"SalaryCode={self._meta['salary_code']!r} "
             f"Manifold={self._meta['manifold']!r} "
             f"Mode={self._meta['mode']!r}",
@@ -220,13 +223,14 @@ class InspectionLogger:
             "day": ENGLISH_DAYS[self.started_at.weekday()],
             "started_at": self.started_at.isoformat(timespec="seconds"),
             "updated_at": datetime.now().isoformat(timespec="seconds"),
-            "item_code": self._meta.get("item_code", ""),
-            "production_number": self._meta.get("production_number", ""),
+            "prod_order_number": self._meta.get("prod_order_number", ""),
+            "operation_number": self._meta.get("operation_number", ""),
             "salary_code": self._meta.get("salary_code", ""),
             "manifold": self._meta.get("manifold", ""),
             "mode": self._meta.get("mode", ""),
             "pass_count": self._pass_count,
             "fail_count": self._fail_count,
+            "warn_count": self._warn_count,
             "session_csv": self.session_csv_path,
         }
         tmp = self.session_meta_path + ".tmp"
@@ -239,12 +243,14 @@ class InspectionLogger:
             pass
 
     def log_inspection(self, result: Dict[str, Any]):
-        """Log a hole decision. Intensity and eval time are ignored."""
+        """Log a hole decision. Intensity and eval time are ignored in CSV; burr telemetry writes to sidecar JSONL."""
         res_str = str((result or {}).get("result", "")).upper()
         if res_str == "PASS":
             self._pass_count += 1
         elif res_str == "FAIL":
             self._fail_count += 1
+        elif res_str == "WARN":
+            self._warn_count += 1
         self._write_session_meta(status="ACTIVE")
         self.log_queue.put({
             "type": "inspection",
@@ -302,8 +308,8 @@ class InspectionLogger:
             ENGLISH_DAYS[timestamp.weekday()],
             _format_time(timestamp),
             item.get("session", self.session_id),
-            _excel_safe(str(meta.get("item_code", ""))),
-            _excel_safe(str(meta.get("production_number", ""))),
+            _excel_safe(str(meta.get("prod_order_number", ""))),
+            _excel_safe(str(meta.get("operation_number", ""))),
             _excel_safe(str(meta.get("salary_code", ""))),
             _excel_safe(str(meta.get("manifold", ""))),
             _excel_safe(str(meta.get("mode", ""))),
@@ -319,6 +325,28 @@ class InspectionLogger:
         self._append_csv_row(master_csv_path, row)
         # 2. Dedicated per-session log (logs/sessions/<session>/inspection_log.csv)
         self._append_csv_row(self.session_csv_path, row)
+        # 3. Burr telemetry & borescope audit sidecar (preserves strict 15-col CSV)
+        has_burr_payload = (
+            str(data.get("result", "")).upper() == "WARN"
+            or data.get("burr_score") is not None
+            or bool(data.get("burr_reason"))
+            or bool(data.get("output_metrics"))
+            or data.get("decision_source") in ("camera_burr_check", "borescope_confirm")
+        )
+        if has_burr_payload:
+            record = {
+                "timestamp": timestamp.isoformat(timespec="milliseconds"),
+                "session": item.get("session", self.session_id),
+                "manifold": meta.get("manifold", ""),
+                "rule_id": data.get("rule_id", ""),
+                "result": data.get("result", ""),
+                "decision_source": data.get("decision_source", "camera"),
+                "burr_score": data.get("burr_score"),
+                "burr_reason": data.get("burr_reason", ""),
+                "output_metrics": data.get("output_metrics"),
+            }
+            with open(self.session_burr_log_path, "a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
 _logger = None

@@ -25,6 +25,7 @@ from PyQt6.QtCore import Qt
 from config_loader import manifold_folder_for_label
 from logic_engine import parse_face_to_faces
 from session_overlay import SessionBusyOverlay
+from ui_theme import build_stylesheet, get_theme, theme_tokens
 from connectivity_rules_io import (
     ConnectionRow,
     RoiAlignPlan,
@@ -65,8 +66,7 @@ class _DryRunDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Review hole connections")
         self.setMinimumSize(560, 420)
-        if stylesheet:
-            self.setStyleSheet(stylesheet)
+        self.setStyleSheet(stylesheet or build_stylesheet(get_theme()))
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(12)
@@ -121,9 +121,9 @@ class RuleEditorDialog(QDialog):
         self._stylesheet = stylesheet
         self.saved = False
         self.setWindowTitle("Hole connections")
-        self.setMinimumSize(920, 560)
-        if stylesheet:
-            self.setStyleSheet(stylesheet)
+        self.setMinimumSize(940, 580)
+        self._stylesheet = stylesheet or build_stylesheet(get_theme())
+        self.setStyleSheet(self._stylesheet)
 
         self._old_rules = load_rules_file(self._path)
         self._roi_names = roi_names_by_face(config_dir, self._folder)
@@ -145,8 +145,9 @@ class RuleEditorDialog(QDialog):
         layout.addWidget(hint)
 
         if inspection_running:
+            c = theme_tokens()
             warn = QLabel("STOP inspection before saving. Cameras stay open.")
-            warn.setStyleSheet("color: #8a5a12; font-weight: 600;")
+            warn.setStyleSheet(f"color: {c['warn']}; font-weight: 600;")
             layout.addWidget(warn)
 
         self.table = QTableWidget(0, 5)

@@ -21,6 +21,7 @@ CAMERAS_FILE = os.path.join(CONFIG_DIR, "cameras.json")
 ROIS_FILE = os.path.join(CONFIG_DIR, "rois.json")
 RULES_FILE = "connectivity_rules.json"
 MANIFOLDS_REGISTRY_FILE = "manifolds_registry.json"
+BURR_BASELINE_FILE = "burr_baseline.json"
 
 # Shipped defaults when registry file is missing or empty
 DEFAULT_MANIFOLD_REGISTRY_ENTRIES: List[Dict[str, str]] = [
@@ -365,6 +366,39 @@ def save_rules(filepath: str, rules: List[Dict[str, Any]], backup: bool = True) 
     from connectivity_rules_io import save_rules_atomic
 
     return save_rules_atomic(filepath, rules, backup=backup)
+
+
+def burr_baseline_path(config_dir: str, manifold_folder: str) -> str:
+    """Path to per-manifold golden burr baseline JSON (`config/<MANIFOLD>/burr_baseline.json`)."""
+    return os.path.normpath(
+        os.path.join(os.path.abspath(config_dir), manifold_folder, BURR_BASELINE_FILE)
+    )
+
+
+def load_burr_baseline(config_dir: str, manifold_folder: str) -> Optional[Dict[str, Any]]:
+    """Load golden burr baseline JSON if present; returns None cleanly when absent."""
+    path = burr_baseline_path(config_dir, manifold_folder)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError) as e:
+        print(f"[ConfigLoader] Error loading burr baseline {path}: {e}")
+        return None
+
+
+def save_burr_baseline(config_dir: str, manifold_folder: str, data: Dict[str, Any]) -> str:
+    """Atomic write of per-manifold `burr_baseline.json`."""
+    path = burr_baseline_path(config_dir, manifold_folder)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp_path = path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp_path, path)
+    return path
 
 
 def get_rules_by_face(rules: List[Dict], face: str) -> List[Dict]:

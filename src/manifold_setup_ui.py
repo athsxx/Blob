@@ -43,6 +43,7 @@ from connectivity_rules_io import (
     write_connections_workbook,
     write_rules_from_workbook,
 )
+from ui_theme import build_stylesheet, get_theme
 
 BLANK_TEMPLATE = "__blank__"
 IMPORT_SPREADSHEET = "__xlsx__"
@@ -169,8 +170,8 @@ class AddManifoldDialog(QDialog):
 
         self.setWindowTitle("Add manifold")
         self.resize(620, 560)
-        if stylesheet:
-            self.setStyleSheet(stylesheet)
+        self._stylesheet = stylesheet or build_stylesheet(get_theme())
+        self.setStyleSheet(self._stylesheet)
 
         self._cameras: List[Dict[str, Any]] = load_all_cameras_from_file(self._cameras_file)
         self._face_rows: Dict[str, Dict[str, Any]] = {}
