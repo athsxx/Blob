@@ -13,7 +13,7 @@ from __future__ import annotations
 import os
 from typing import Dict, Iterable, Optional, Set
 
-from PyQt6.QtCore import QByteArray, QSize, Qt
+from PyQt6.QtCore import QByteArray, QRectF, QSize, Qt
 from PyQt6.QtGui import QIcon, QPainter, QPixmap
 from PyQt6.QtSvg import QSvgRenderer
 from PyQt6.QtSvgWidgets import QSvgWidget
@@ -556,22 +556,32 @@ QFrame#instructionPanel {{
     border-right: 1px solid {c["border"]};
 }}
 QFrame#cameraWorkspace {{
-    background-color: {c["pane"]};
+    background-color: {c["camera_bg"]};
     border: none;
 }}
+QFrame#cameraGridFrame {{
+    background: transparent;
+    border: none;
+}}
+QLabel#cameraLegend {{
+    color: #F3F4F6;
+    font-size: 12px;
+    font-weight: 500;
+    background: transparent;
+}}
 QFrame#cameraCell {{
-    background-color: {c["camera_bg"]};
-    border: 1px solid {c["border"]};
-    border-radius: 4px;
+    background-color: #0E1014;
+    border: 1px solid #2C3038;
+    border-radius: 3px;
 }}
 QFrame#cameraCell[stepRole="input"] {{
-    border: 2px solid {c["laser_input"]};
+    border: 2px solid #38BDF8;
 }}
 QFrame#cameraCell[stepRole="output"] {{
-    border: 2px solid {c["laser_output"]};
+    border: 2px solid #F59E0B;
 }}
 QFrame#cameraCell[stepRole="both"] {{
-    border: 2px solid {c["laser_input"]};
+    border: 2px solid #38BDF8;
 }}
 QFrame#insertCard {{
     background-color: {c["laser_input_bg"]};
@@ -772,15 +782,17 @@ def make_svg_icon(name: str, color: Optional[str] = None, size: int = 16) -> QIc
     stroke = color or theme_tokens()["ink"]
     svg = (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" '
-        f'viewBox="0 0 24 24" fill="none" stroke="{stroke}" stroke-width="2" '
-        f'stroke-linecap="round" stroke-linejoin="round">{body.replace("currentColor", stroke)}</svg>'
+        f'viewBox="0 0 24 24">'
+        f'<g fill="none" stroke="{stroke}" stroke-width="2" '
+        f'stroke-linecap="round" stroke-linejoin="round">'
+        f'{body.replace("currentColor", stroke)}</g></svg>'
     )
     renderer = QSvgRenderer(QByteArray(svg.encode("utf-8")))
     pm = QPixmap(size * 2, size * 2)
     pm.setDevicePixelRatio(2.0)
     pm.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pm)
-    renderer.render(painter)
+    renderer.render(painter, QRectF(0.0, 0.0, float(size), float(size)))
     painter.end()
     return QIcon(pm)
 

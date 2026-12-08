@@ -178,39 +178,40 @@ if HAS_PYQT6:
     # ──────────────────────────────────────────────
 
     class CameraWidget(QFrame):
-        """Single camera feed cell with semantic border role and crisp dark-backdrop badges."""
+        """Single camera feed cell with edge-to-edge cut-to-cut video and crisp white badges."""
 
         def __init__(self, face: str, usb_index: Optional[int] = None, parent=None):
             super().__init__(parent)
             self.face = face
             self.setObjectName("cameraCell")
             self.setProperty("stepRole", "idle")
-            self.setMinimumSize(180, 118)
+            self.setMinimumSize(140, 96)
             self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+            self._last_pixmap: Optional[QPixmap] = None
 
             layout = QVBoxLayout(self)
-            layout.setContentsMargins(2, 2, 2, 2)
+            layout.setContentsMargins(0, 0, 0, 0)
             layout.setSpacing(0)
 
             self.feed_label = QLabel()
             self.feed_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.feed_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-            self.feed_label.setMinimumSize(120, 88)
+            self.feed_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+            self.feed_label.setMinimumSize(100, 72)
             label_text = f"USB {usb_index} · Face {face}" if usb_index is not None else f"Face {face}"
             self.feed_label.setText(f"{label_text}\nNO SIGNAL")
             self.feed_label.setStyleSheet(
-                "background-color: transparent; color: #9DA3AE; "
-                "font-family: 'Cascadia Mono', 'Consolas', monospace; font-size: 11px; font-weight: 600;"
+                "background-color: #0E1014; color: #FFFFFF; "
+                "font-family: 'Cascadia Mono', 'Consolas', monospace; font-size: 11.5px; font-weight: 600;"
             )
             self.feed_label.setToolTip(
-                "Scaled preview only. Laser ROIs run at full camera resolution."
+                "Cut-to-cut preview only. Laser ROIs run at full camera resolution and stay locked to frame pixels."
             )
             layout.addWidget(self.feed_label, stretch=1)
 
             self._face_lbl = QLabel(label_text, self)
             self._face_lbl.setStyleSheet(
-                "background-color: rgba(18, 20, 24, 215); color: #F3F4F6; "
-                "border: 1px solid rgba(255, 255, 255, 36); "
+                "background-color: rgba(14, 16, 20, 224); color: #FFFFFF; "
+                "border: 1px solid rgba(255, 255, 255, 58); "
                 "font-weight: 600; font-size: 10.5px; padding: 3px 7px; border-radius: 3px;"
             )
             self._face_lbl.adjustSize()
@@ -218,9 +219,10 @@ if HAS_PYQT6:
 
             self._fps_lbl = QLabel("-- fps", self)
             self._fps_lbl.setStyleSheet(
-                "background-color: rgba(18, 20, 24, 200); color: #9DA3AE; "
+                "background-color: rgba(14, 16, 20, 212); color: #F3F4F6; "
+                "border: 1px solid rgba(255, 255, 255, 36); "
                 "font-family: 'Cascadia Mono', 'Consolas', monospace; "
-                "font-size: 10px; padding: 2px 6px; border-radius: 3px;"
+                "font-size: 10px; font-weight: 600; padding: 2px 6px; border-radius: 3px;"
             )
             self._fps_lbl.adjustSize()
             self._fps_lbl.move(6, 6 + self._face_lbl.height() + 4)
@@ -238,6 +240,8 @@ if HAS_PYQT6:
             self._face_lbl.setText(text)
             self._face_lbl.adjustSize()
             if not assigned:
+                self._last_pixmap = None
+                self.feed_label.setPixmap(QPixmap())
                 self.feed_label.setText(f"{text}\nNO CAMERA")
                 self._fps_lbl.setText("—")
                 self._fps_lbl.adjustSize()
@@ -250,15 +254,17 @@ if HAS_PYQT6:
             if hole_id:
                 self._target_lbl.setText(str(hole_id))
                 if role in ("input", "both"):
-                    bg = "rgba(0, 120, 212, 232)"
+                    bg = "rgba(0, 120, 212, 238)"
                 else:
-                    bg = "rgba(180, 114, 10, 232)"
+                    bg = "rgba(180, 114, 10, 238)"
                 self._target_lbl.setStyleSheet(
                     f"background-color: {bg}; color: #FFFFFF; "
+                    "border: 1px solid rgba(255, 255, 255, 72); "
                     "font-weight: 600; font-size: 10.5px; padding: 3px 8px; border-radius: 3px;"
                 )
                 self._target_lbl.adjustSize()
                 self._target_lbl.show()
+                self._target_lbl.raise_()
                 self._reposition_target_lbl()
             else:
                 self._target_lbl.hide()
@@ -268,24 +274,33 @@ if HAS_PYQT6:
             tw = self._target_lbl.width()
             self._target_lbl.move(max(6, w - tw - 8), 6)
 
-        def update_frame(self, frame: np.ndarray) -> None:
+        def _render_scaled_pixmap(self) -> None:
+            if self._last_pixmap is None or self._last_pixmap.isNull():
+                return
             w = self.feed_label.width()
             h = self.feed_label.height()
             if w < 10 or h < 10:
                 return
+            scaled = self._last_pixmap.scaled(
+                w, h, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation
+            )
+            self.feed_label.setPixmap(scaled)
+
+        def update_frame(self, frame: np.ndarray) -> None:
             fh, fw = frame.shape[:2]
             if hasattr(QImage.Format, "Format_BGR888"):
                 if not frame.flags["C_CONTIGUOUS"]:
                     frame = np.ascontiguousarray(frame)
-                qimg = QImage(frame.data, fw, fh, 3 * fw, QImage.Format.Format_BGR888)
+                qimg = QImage(frame.data, fw, fh, 3 * fw, QImage.Format.Format_BGR888).copy()
             else:
                 rgb = frame[..., ::-1].copy()
-                qimg = QImage(rgb.data, fw, fh, 3 * fw, QImage.Format.Format_RGB888)
-            pixmap = QPixmap.fromImage(qimg)
-            scaled = pixmap.scaled(
-                w, h, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
-            )
-            self.feed_label.setPixmap(scaled)
+                qimg = QImage(rgb.data, fw, fh, 3 * fw, QImage.Format.Format_RGB888).copy()
+            self._last_pixmap = QPixmap.fromImage(qimg)
+            self._render_scaled_pixmap()
+            self._face_lbl.raise_()
+            self._fps_lbl.raise_()
+            if self._target_lbl.isVisible():
+                self._target_lbl.raise_()
 
         def update_stats(self, fps: float, det_count: int) -> None:  # noqa: ARG002
             self._fps_lbl.setText(f"{fps:.1f} fps")
@@ -293,6 +308,7 @@ if HAS_PYQT6:
 
         def resizeEvent(self, event) -> None:
             super().resizeEvent(event)
+            self._render_scaled_pixmap()
             self._face_lbl.move(6, 6)
             self._fps_lbl.move(6, 6 + self._face_lbl.height() + 4)
             if self._target_lbl.isVisible():
@@ -318,7 +334,8 @@ if HAS_PYQT6:
             outer.setSpacing(0)
 
             header = QFrame()
-            header.setStyleSheet("background: transparent;")
+            header.setObjectName("stepListHeader")
+            header.setStyleSheet("QFrame#stepListHeader { background: transparent; border: none; }")
             header_row = QHBoxLayout(header)
             header_row.setContentsMargins(10, 8, 6, 8)
             header_row.setSpacing(4)
@@ -338,7 +355,8 @@ if HAS_PYQT6:
             self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
             self._inner = QWidget()
-            self._inner.setStyleSheet("background: transparent;")
+            self._inner.setObjectName("stepListInner")
+            self._inner.setStyleSheet("QWidget#stepListInner { background: transparent; }")
             self._vbox = QVBoxLayout(self._inner)
             self._vbox.setContentsMargins(6, 2, 6, 8)
             self._vbox.setSpacing(3)
@@ -846,7 +864,8 @@ if HAS_PYQT6:
             self._out_scroll.setWidgetResizable(True)
             self._out_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             self._out_widget = QWidget()
-            self._out_widget.setStyleSheet("background: transparent;")
+            self._out_widget.setObjectName("expectOutWidget")
+            self._out_widget.setStyleSheet("QWidget#expectOutWidget { background: transparent; }")
             self._out_layout = QVBoxLayout(self._out_widget)
             self._out_layout.setContentsMargins(0, 0, 0, 0)
             self._out_layout.setSpacing(4)
@@ -2549,13 +2568,13 @@ if HAS_PYQT6:
             cl.addWidget(self.btn_override)
             cl.addWidget(self.btn_voice)
 
-            # Segmented Camera View Switch: Grid 3×2 | Focus Active
+            # Segmented Camera View Switch: Grid 2×3 | Focus Active
             cam_mode_host = QFrame()
             cam_mode_host.setObjectName("segmentedHost")
             cmhl = QHBoxLayout(cam_mode_host)
             cmhl.setContentsMargins(2, 2, 2, 2)
             cmhl.setSpacing(2)
-            self.btn_cam_grid = QPushButton("Grid 3×2")
+            self.btn_cam_grid = QPushButton("Grid 2×3")
             self.btn_cam_grid.setObjectName("segBtn")
             self.btn_cam_grid.setProperty("active", "true")
             self.btn_cam_grid.clicked.connect(lambda: self.set_camera_layout_mode("grid"))
@@ -2606,19 +2625,26 @@ if HAS_PYQT6:
             right_panel = QFrame()
             right_panel.setObjectName("cameraWorkspace")
             right_layout = QVBoxLayout(right_panel)
-            right_layout.setContentsMargins(10, 8, 10, 10)
-            right_layout.setSpacing(8)
+            right_layout.setContentsMargins(6, 6, 6, 6)
+            right_layout.setSpacing(6)
 
-            legend = QLabel("Blue border: Insert face   ·   Amber border: Expected light-out face   ·   Green ROI: Laser detected")
-            legend.setObjectName("pageMeta")
+            legend = QLabel(
+                "<span style='color:#38BDF8;font-weight:700;'>● Cyan</span> Insert face"
+                " &nbsp;&nbsp;·&nbsp;&nbsp; "
+                "<span style='color:#F59E0B;font-weight:700;'>● Amber</span> Expected light-out face"
+                " &nbsp;&nbsp;·&nbsp;&nbsp; "
+                "<span style='color:#4ADE80;font-weight:700;'>● Green</span> Laser detected"
+            )
+            legend.setObjectName("cameraLegend")
+            legend.setTextFormat(Qt.TextFormat.RichText)
             legend.setWordWrap(True)
             right_layout.addWidget(legend)
 
             self.camera_grid_frame = QFrame()
-            self.camera_grid_frame.setStyleSheet("background: transparent;")
+            self.camera_grid_frame.setObjectName("cameraGridFrame")
             self.camera_grid = QGridLayout(self.camera_grid_frame)
             self.camera_grid.setContentsMargins(0, 0, 0, 0)
-            self.camera_grid.setSpacing(8)
+            self.camera_grid.setSpacing(4)
             right_layout.addWidget(self.camera_grid_frame, stretch=1)
 
             body_layout.addWidget(right_panel, stretch=1)
@@ -3324,48 +3350,90 @@ if HAS_PYQT6:
                 if item.widget():
                     item.widget().setParent(None)
 
-            for r in range(3):
+            for r in range(6):
                 self.camera_grid.setRowStretch(r, 0)
             for col in range(6):
                 self.camera_grid.setColumnStretch(col, 0)
 
             if mode == "focus" and active:
                 idle = [f for f in faces if f not in active]
-                # Top row (row 0): promote active Insert/Output faces with 3x stretch
-                self.camera_grid.setRowStretch(0, 3)
-                self.camera_grid.setRowStretch(1, 1)
-                total_cols = 6
-                for c_idx in range(total_cols):
-                    self.camera_grid.setColumnStretch(c_idx, 1)
-                top_n = len(active)
-                for idx, face in enumerate(active):
-                    cw = self.camera_widgets.get(f"CAM_{face}")
-                    if not cw:
-                        continue
-                    c_start = (idx * total_cols) // top_n
-                    c_end = ((idx + 1) * total_cols) // top_n
-                    self.camera_grid.addWidget(cw, 0, c_start, 1, max(1, c_end - c_start))
-                    cw.setVisible(True)
-                if idle:
-                    bot_n = len(idle)
+                if len(active) == 2 and len(idle) == 4:
+                    # Landscape-preserving 2-active focus: 2 large stacked feeds on left (~63%), 4 idle stacked on right (~37%)
+                    self.camera_grid.setColumnStretch(0, 17)
+                    self.camera_grid.setColumnStretch(1, 10)
+                    for r in range(4):
+                        self.camera_grid.setRowStretch(r, 1)
+                    for idx, face in enumerate(active):
+                        cw = self.camera_widgets.get(f"CAM_{face}")
+                        if cw:
+                            self.camera_grid.addWidget(cw, idx * 2, 0, 2, 1)
+                            cw.setVisible(True)
                     for idx, face in enumerate(idle):
+                        cw = self.camera_widgets.get(f"CAM_{face}")
+                        if cw:
+                            self.camera_grid.addWidget(cw, idx, 1, 1, 1)
+                            cw.setVisible(True)
+                elif len(active) == 1:
+                    # Single hero on top (60% height), remaining 5 in 2 landscape sub-rows below (40%)
+                    self.camera_grid.setRowStretch(0, 6)
+                    self.camera_grid.setRowStretch(1, 2)
+                    self.camera_grid.setRowStretch(2, 2)
+                    for c_idx in range(6):
+                        self.camera_grid.setColumnStretch(c_idx, 1)
+                    hero_cw = self.camera_widgets.get(f"CAM_{active[0]}")
+                    if hero_cw:
+                        self.camera_grid.addWidget(hero_cw, 0, 0, 1, 6)
+                        hero_cw.setVisible(True)
+                    for idx, face in enumerate(idle[:3]):
+                        cw = self.camera_widgets.get(f"CAM_{face}")
+                        if cw:
+                            self.camera_grid.addWidget(cw, 1, idx * 2, 1, 2)
+                            cw.setVisible(True)
+                    rem = idle[3:]
+                    for idx, face in enumerate(rem):
+                        cw = self.camera_widgets.get(f"CAM_{face}")
+                        if cw:
+                            c_start = (idx * 6) // len(rem)
+                            c_end = ((idx + 1) * 6) // len(rem)
+                            self.camera_grid.addWidget(cw, 2, c_start, 1, max(1, c_end - c_start))
+                            cw.setVisible(True)
+                else:
+                    # 3+ active faces: promote active row on top (3:2) and idle faces below
+                    self.camera_grid.setRowStretch(0, 3)
+                    self.camera_grid.setRowStretch(1, 2)
+                    total_cols = 6
+                    for c_idx in range(total_cols):
+                        self.camera_grid.setColumnStretch(c_idx, 1)
+                    top_n = len(active)
+                    for idx, face in enumerate(active):
                         cw = self.camera_widgets.get(f"CAM_{face}")
                         if not cw:
                             continue
-                        c_start = (idx * total_cols) // bot_n
-                        c_end = ((idx + 1) * total_cols) // bot_n
-                        self.camera_grid.addWidget(cw, 1, c_start, 1, max(1, c_end - c_start))
+                        c_start = (idx * total_cols) // top_n
+                        c_end = ((idx + 1) * total_cols) // top_n
+                        self.camera_grid.addWidget(cw, 0, c_start, 1, max(1, c_end - c_start))
                         cw.setVisible(True)
+                    if idle:
+                        bot_n = len(idle)
+                        for idx, face in enumerate(idle):
+                            cw = self.camera_widgets.get(f"CAM_{face}")
+                            if not cw:
+                                continue
+                            c_start = (idx * total_cols) // bot_n
+                            c_end = ((idx + 1) * total_cols) // bot_n
+                            self.camera_grid.addWidget(cw, 1, c_start, 1, max(1, c_end - c_start))
+                            cw.setVisible(True)
             else:
-                for col in range(3):
+                # 2 columns × 3 rows: landscape-matched cells so 16:10 feeds display cut-to-cut with minimal stretch
+                for col in range(2):
                     self.camera_grid.setColumnStretch(col, 1)
-                for row in range(2):
+                for row in range(3):
                     self.camera_grid.setRowStretch(row, 1)
                 for index, face in enumerate(faces):
                     cw = self.camera_widgets.get(f"CAM_{face}")
                     if not cw:
                         continue
-                    row, col = divmod(index, 3)
+                    row, col = divmod(index, 2)
                     self.camera_grid.addWidget(cw, row, col)
                     cw.setVisible(True)
 

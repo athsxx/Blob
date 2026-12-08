@@ -785,28 +785,37 @@ class CameraWorker:
         return result
     
     def draw_overlays(self, frame: np.ndarray, detections: List[Dict]) -> np.ndarray:
-        """Draw ROI ellipses/circles and detection status on frame."""
+        """Draw ROI ellipses/circles and high-contrast white labels on frame."""
         display = frame.copy()
-        
+        h_frame, w_frame = display.shape[:2]
+        # Scale strokes and text proportionally to capture resolution (e.g. 1280x800 vs 640x400)
+        # so overlays stay crisp and legible after downscaling to dashboard tiles.
+        res_scale = max(1.0, min(2.5, w_frame / 640.0))
+
         # Map detections by hole_id for O(1) lookup
         det_map = {d['hole_id']: d for d in detections}
-        
+
+        # Draw idle ROIs first and active (IN / OUT / laser OK) ROIs last so active labels are never occluded
+        ordered_rois = []
         for roi in self.rois:
             hole_id = roi['hole_id']
-            cx, cy, w, h, angle = self._scaled_roi(roi)
-            
             hole_key = _hole_key(hole_id)
             is_input = hole_key in self.highlight_inputs or (
                 self.target_hole_id and hole_key == _hole_key(self.target_hole_id)
             )
             is_output = hole_key in self.highlight_outputs
             det = det_map.get(hole_id)
-            # Stable laser turns the ring green. A flicker must not hide the step color.
             light_seen = bool(det and det.get("laser"))
+            is_active = bool(light_seen or is_input or is_output)
+            ordered_rois.append((is_active, is_input, is_output, light_seen, det, roi))
+        ordered_rois.sort(key=lambda item: 1 if item[0] else 0)
 
-            # Every saved hole stays visible in red. The current step overrides
+        for is_active, is_input, is_output, light_seen, det, roi in ordered_rois:
+            hole_id = roi['hole_id']
+            cx, cy, w, h, angle = self._scaled_roi(roi)
+
             # High-contrast industrial overlay colors (BGR):
-            # Green = laser detected, Cyan-Blue = active insert, Amber = expected output, Cool Slate = idle.
+            # Green = laser detected, Cyan-Blue = active insert, Amber = expected output, Crisp White/Silver = idle.
             if light_seen:
                 color = (95, 235, 80)
             elif is_input:
@@ -814,22 +823,18 @@ class CameraWorker:
             elif is_output:
                 color = (35, 205, 255)
             else:
-                color = (176, 182, 194)
+                color = (232, 236, 242)
 
-            is_active = bool(light_seen or is_input or is_output)
-            thickness = 3 if is_active else 1
+            thickness = max(2, int(round((2.6 if is_active else 1.4) * res_scale)))
+            halo_thick = thickness + max(2, int(round(1.6 * res_scale)))
 
-            # Draw subtle dark outer halo on active ROIs so edges stay readable over bright metal glare
-            if is_active:
-                if w == h:
-                    cv2.circle(display, (cx, cy), w, (18, 20, 24), thickness + 2)
-                else:
-                    cv2.ellipse(display, (cx, cy), (w, h), angle, 0, 360, (18, 20, 24), thickness + 2)
-
+            # Dark outer halo keeps both idle and active ROI rings legible over bright glare or dark metal
             if w == h:
-                cv2.circle(display, (cx, cy), w, color, thickness)
+                cv2.circle(display, (cx, cy), w, (14, 16, 22), halo_thick, cv2.LINE_AA)
+                cv2.circle(display, (cx, cy), w, color, thickness, cv2.LINE_AA)
             else:
-                cv2.ellipse(display, (cx, cy), (w, h), angle, 0, 360, color, thickness)
+                cv2.ellipse(display, (cx, cy), (w, h), angle, 0, 360, (14, 16, 22), halo_thick, cv2.LINE_AA)
+                cv2.ellipse(display, (cx, cy), (w, h), angle, 0, 360, color, thickness, cv2.LINE_AA)
 
             if is_input:
                 prefix = "IN "
@@ -841,24 +846,62 @@ class CameraWorker:
             if det and det.get("laser"):
                 label += " OK"
             safe_lbl = _cv2_safe_text(label)
-            font_scale = 0.52 if is_active else 0.44
-            font_thick = 1
+
+            font_scale = (0.54 if is_active else 0.36) * res_scale
+            font_thick = max(1, int(round((1.5 if is_active else 1.05) * res_scale)))
+            pad_x = max(4, int(round(4 * res_scale)))
+            pad_y = max(3, int(round(3 * res_scale)))
+            gap_y = max(5, int(round(6 * res_scale)))
             (tw, th), baseline = cv2.getTextSize(safe_lbl, cv2.FONT_HERSHEY_SIMPLEX, font_scale, font_thick)
-            h_frame, w_frame = display.shape[:2]
-            tx = max(4, min(cx - tw // 2, w_frame - tw - 6))
-            ty = cy - max(w, h) - 8
-            if ty - th < 4:
-                ty = min(h_frame - 26, cy + max(w, h) + th + 8)
+
+            tx = max(pad_x + 2, min(cx - tw // 2, w_frame - tw - pad_x - 4))
+            ty = cy - max(w, h) - gap_y
+            if ty - th - pad_y < 4:
+                ty = min(h_frame - int(round(28 * res_scale)), cy + max(w, h) + th + gap_y)
+
             if is_active:
-                cv2.rectangle(display, (tx - 4, ty - th - 3), (tx + tw + 4, ty + baseline + 2), (18, 20, 26), -1)
-                cv2.rectangle(display, (tx - 4, ty - th - 3), (tx + tw + 4, ty + baseline + 2), color, 1)
-                cv2.putText(display, safe_lbl, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, font_scale, (255, 255, 255), font_thick, cv2.LINE_AA)
+                x1 = max(2, tx - pad_x)
+                y1 = max(2, ty - th - pad_y)
+                x2 = min(w_frame - 2, tx + tw + pad_x)
+                y2 = min(h_frame - 2, ty + baseline + pad_y)
+                border_w = max(1, int(round(1.5 * res_scale)))
+                cv2.rectangle(display, (x1, y1), (x2, y2), (16, 18, 24), -1)
+                cv2.rectangle(display, (x1, y1), (x2, y2), color, border_w)
+                cv2.putText(
+                    display,
+                    safe_lbl,
+                    (tx, ty),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    font_scale,
+                    (255, 255, 255),
+                    font_thick,
+                    cv2.LINE_AA,
+                )
             else:
-                cv2.putText(display, safe_lbl, (tx + 1, ty + 1), cv2.FONT_HERSHEY_SIMPLEX, font_scale, (15, 18, 22), font_thick, cv2.LINE_AA)
-                cv2.putText(display, safe_lbl, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, font_scale, color, font_thick, cv2.LINE_AA)
-        
-        # Draw target indicator banner with dark backdrop if this camera has the active target
-        h_frame, w_frame = display.shape[:2]
+                # Crisp white text with dark outline keeps dense faces (e.g. Face B 27 holes) readable without blocking holes
+                outline_thick = font_thick + max(2, int(round(2.0 * res_scale)))
+                cv2.putText(
+                    display,
+                    safe_lbl,
+                    (tx, ty),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    font_scale,
+                    (12, 14, 18),
+                    outline_thick,
+                    cv2.LINE_AA,
+                )
+                cv2.putText(
+                    display,
+                    safe_lbl,
+                    (tx, ty),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    font_scale,
+                    (255, 255, 255),
+                    font_thick,
+                    cv2.LINE_AA,
+                )
+
+        # Draw target indicator banner with dark backdrop and crisp white text
         banner_text = None
         banner_color = None
         if self.highlight_inputs or self.target_hole_id:
@@ -870,12 +913,38 @@ class CameraWorker:
             banner_text = _cv2_safe_text(f"LOOK: {shown}")
             banner_color = (35, 205, 255)
         if banner_text and banner_color:
-            (bw, bh), bbase = cv2.getTextSize(banner_text, cv2.FONT_HERSHEY_SIMPLEX, 0.56, 2)
-            bx, by = 10, h_frame - 12
-            cv2.rectangle(display, (bx - 6, by - bh - 5), (min(w_frame - 4, bx + bw + 8), by + bbase + 4), (18, 20, 26), -1)
-            cv2.rectangle(display, (bx - 6, by - bh - 5), (min(w_frame - 4, bx + bw + 8), by + bbase + 4), banner_color, 1)
-            cv2.putText(display, banner_text, (bx, by), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (255, 255, 255), 1, cv2.LINE_AA)
-        
+            b_scale = 0.56 * res_scale
+            b_thick = max(1, int(round(1.5 * res_scale)))
+            b_pad_x = max(6, int(round(6 * res_scale)))
+            b_pad_y = max(4, int(round(4 * res_scale)))
+            (bw, bh), bbase = cv2.getTextSize(banner_text, cv2.FONT_HERSHEY_SIMPLEX, b_scale, b_thick)
+            bx = max(8, int(round(10 * res_scale)))
+            by = h_frame - max(10, int(round(12 * res_scale)))
+            cv2.rectangle(
+                display,
+                (bx - b_pad_x, by - bh - b_pad_y),
+                (min(w_frame - 4, bx + bw + b_pad_x), by + bbase + b_pad_y),
+                (16, 18, 24),
+                -1,
+            )
+            cv2.rectangle(
+                display,
+                (bx - b_pad_x, by - bh - b_pad_y),
+                (min(w_frame - 4, bx + bw + b_pad_x), by + bbase + b_pad_y),
+                banner_color,
+                max(1, int(round(1.4 * res_scale))),
+            )
+            cv2.putText(
+                display,
+                banner_text,
+                (bx, by),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                b_scale,
+                (255, 255, 255),
+                b_thick,
+                cv2.LINE_AA,
+            )
+
         return display
     
     def run(self):

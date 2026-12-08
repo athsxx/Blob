@@ -193,13 +193,23 @@ class UiRevampEndToEndTests(unittest.TestCase):
             self.assertIn("next", events)
             self.assertIn("prev", events)
 
-            # Toggle Focus Active <-> Grid 3x2 camera layouts
+            # Toggle Focus Active <-> Grid 2x3 camera layouts & verify cut-to-cut fill
+            self.assertEqual(win.btn_cam_grid.text(), "Grid 2×3")
             win.set_camera_layout_mode("focus")
             self.assertEqual(win._camera_layout_mode, "focus")
             self.assertEqual(win.camera_grid.count(), 6)
             win.set_camera_layout_mode("grid")
             self.assertEqual(win._camera_layout_mode, "grid")
             self.assertEqual(win.camera_grid.count(), 6)
+            # Feed scales edge-to-edge (cut-to-cut) to fill feed_label completely
+            sample_frame = np.full((400, 640, 3), 40, dtype=np.uint8)
+            cw_a = win.camera_widgets["CAM_A"]
+            cw_a.update_frame(sample_frame)
+            self.app.processEvents()
+            pm = cw_a.feed_label.pixmap()
+            self.assertIsNotNone(pm)
+            self.assertEqual(pm.width(), cw_a.feed_label.width())
+            self.assertEqual(pm.height(), cw_a.feed_label.height())
 
             win.btn_stop.click()
             self.assertIn("stop", events)
@@ -356,9 +366,15 @@ class UiRevampEndToEndTests(unittest.TestCase):
             )
             worker.trace.close()
             self.assertEqual(out.shape, frame.shape)
-            # Idle ROI pixel at right edge (80+16, 12) should be slate gray (~176,182,194), NOT bright red (0,0,255)
+            # Idle ROI pixel at right edge (80+16, 12) should be crisp white/silver (~232,236,242), NOT bright red (0,0,255)
             b, g, r = [int(v) for v in out[12, 96]]
             self.assertFalse(b < 20 and g < 20 and r > 220, f"Idle ROI must not be alarm red; got BGR={(b, g, r)}")
+            self.assertGreater(min(b, g, r), 180, f"Idle ROI ring should be bright white/silver; got BGR={(b, g, r)}")
+            # Verify ROI center coordinates stay invariant with _scaled_roi at full 1280x800 capture resolution
+            worker._build_roi_masks(800, 1280)
+            cx_s, cy_s, w_s, h_s, _ = worker._scaled_roi(worker.rois[1])
+            self.assertEqual((cx_s, cy_s), (400, 200))
+            self.assertEqual((w_s, h_s), (40, 40))
 
     def test_calibration_dialogs_rule_editor_and_add_manifold(self):
         tmp = self._make_temp_config()
