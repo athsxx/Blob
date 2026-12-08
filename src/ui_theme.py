@@ -559,15 +559,95 @@ QFrame#cameraWorkspace {{
     background-color: {c["camera_bg"]};
     border: none;
 }}
+QFrame#cameraStageHeader {{
+    background: transparent;
+    border: none;
+}}
 QFrame#cameraGridFrame {{
     background: transparent;
     border: none;
 }}
 QLabel#cameraLegend {{
-    color: #F3F4F6;
-    font-size: 12px;
+    color: #E6E8EC;
+    font-size: 11.5px;
     font-weight: 500;
     background: transparent;
+}}
+QPushButton#stageBtn {{
+    background-color: #1F232B;
+    color: #D1D5DB;
+    border: 1px solid #333945;
+    border-radius: 3px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+    min-height: 18px;
+}}
+QPushButton#stageBtn:hover {{
+    background-color: #2A303C;
+    color: #FFFFFF;
+    border-color: #4B5563;
+}}
+QPushButton#stageBtn[active="true"] {{
+    background-color: #173524;
+    color: #4ADE80;
+    border: 1px solid #22C55E;
+}}
+QPushButton#stageBtn[active="true"]:hover {{
+    background-color: #1D432E;
+}}
+QPushButton#stageBtn[railActive="true"] {{
+    background-color: #1E2A3A;
+    color: #7DD3FC;
+    border: 1px solid #38BDF8;
+}}
+QFrame#soloBanner {{
+    background-color: #1E1B29;
+    border: 1px solid #810055;
+    border-radius: 3px;
+}}
+QLabel#soloBannerText {{
+    color: #F3F4F6;
+    font-size: 11.5px;
+    font-weight: 600;
+    background: transparent;
+}}
+QFrame#idlePillBar {{
+    background-color: #1A1D24;
+    border: 1px solid #2A2F3A;
+    border-radius: 3px;
+}}
+QLabel#idlePillTitle {{
+    color: #9CA3AF;
+    font-size: 11px;
+    font-weight: 600;
+    background: transparent;
+}}
+QPushButton#idleHealthPill {{
+    background-color: #232730;
+    color: #D1D5DB;
+    border: 1px solid #363C49;
+    border-radius: 3px;
+    padding: 1px 8px;
+    font-family: 'Cascadia Mono', 'Consolas', 'Menlo', monospace;
+    font-size: 10.5px;
+    font-weight: 600;
+    min-height: 18px;
+}}
+QPushButton#idleHealthPill:hover {{
+    background-color: #2E3442;
+    color: #FFFFFF;
+    border-color: #6B7280;
+}}
+QPushButton#idleHealthPill[laserDetected="true"] {{
+    background-color: #143624;
+    color: #4ADE80;
+    border: 1px solid #22C55E;
+}}
+QPushButton#idleHealthPill[strayLaser="true"] {{
+    background-color: #4A1818;
+    color: #FCA5A5;
+    border: 1px solid #EF4444;
 }}
 QFrame#cameraCell {{
     background-color: #0E1014;
@@ -581,7 +661,53 @@ QFrame#cameraCell[stepRole="output"] {{
     border: 2px solid #F59E0B;
 }}
 QFrame#cameraCell[stepRole="both"] {{
-    border: 2px solid #38BDF8;
+    border-top: 2px solid #38BDF8;
+    border-left: 2px solid #38BDF8;
+    border-right: 2px solid #F59E0B;
+    border-bottom: 2px solid #F59E0B;
+}}
+QFrame#cameraCell[laserDetected="true"] {{
+    border: 2px solid #22C55E;
+}}
+QFrame#cameraCell[strayLaser="true"] {{
+    border: 2px solid #EF4444;
+}}
+QFrame#cameraTileHeader {{
+    background-color: #161920;
+    border: none;
+    border-bottom: 1px solid #262A34;
+}}
+QLabel#tileFaceLabel {{
+    color: #FFFFFF;
+    font-size: 10.5px;
+    font-weight: 600;
+    background: transparent;
+}}
+QLabel#tileTargetLabel {{
+    color: #D1D5DB;
+    font-size: 10.5px;
+    font-weight: 500;
+    background: transparent;
+}}
+QLabel#tileFpsLabel {{
+    color: #E6E8EC;
+    font-family: 'Cascadia Mono', 'Consolas', 'Menlo', monospace;
+    font-size: 10px;
+    font-weight: 600;
+    background: transparent;
+}}
+QLabel#tileRoleBadge {{
+    font-size: 9.5px;
+    font-weight: 700;
+    padding: 1px 5px;
+    border-radius: 2px;
+}}
+QLabel#tileTrackBadge {{
+    font-family: 'Cascadia Mono', 'Consolas', 'Menlo', monospace;
+    font-size: 9.5px;
+    font-weight: 700;
+    padding: 1px 5px;
+    border-radius: 2px;
 }}
 QFrame#insertCard {{
     background-color: {c["laser_input_bg"]};
@@ -771,6 +897,10 @@ _SVG_ICONS: Dict[str, str] = {
     "trash": '<polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/>',
     "refresh": '<polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>',
     "home": '<path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/>',
+    "crosshair": '<circle cx="12" cy="12" r="7"/><line x1="12" y1="2" x2="12" y2="6"/><line x1="12" y1="18" x2="12" y2="22"/><line x1="2" y1="12" x2="6" y2="12"/><line x1="18" y1="12" x2="22" y2="12"/>',
+    "lock": '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
+    "pin": '<path d="M12 17v5"/><path d="M8 4h8l-1 6 3 3H6l3-3-1-6z"/>',
+    "layers": '<rect x="3" y="3" width="18" height="11" rx="1"/><line x1="3" y1="19" x2="21" y2="19"/>',
 }
 
 

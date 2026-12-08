@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import os
 import re
 import sys
@@ -86,7 +87,7 @@ def _step_tree(face: str, hole: str, outs: List[Dict], theme: Optional[str] = No
 
 try:
     from PyQt6.QtCore import Qt, QTimer, pyqtSignal, qInstallMessageHandler
-    from PyQt6.QtGui import QCloseEvent, QFont, QImage, QPixmap
+    from PyQt6.QtGui import QCloseEvent, QFont, QFontMetrics, QImage, QKeySequence, QPixmap, QShortcut
     from PyQt6.QtWidgets import (
         QAbstractItemView,
         QApplication,
@@ -178,57 +179,84 @@ if HAS_PYQT6:
     # ──────────────────────────────────────────────
 
     class CameraWidget(QFrame):
-        """Single camera feed cell with edge-to-edge cut-to-cut video and crisp white badges."""
+        """Single camera feed cell with dedicated 24px header bar and aspect-preserved video."""
+
+        sig_toggle_solo = pyqtSignal(str)
 
         def __init__(self, face: str, usb_index: Optional[int] = None, parent=None):
             super().__init__(parent)
-            self.face = face
+            self.face = str(face).upper()
             self.setObjectName("cameraCell")
             self.setProperty("stepRole", "idle")
-            self.setMinimumSize(140, 96)
+            self.setProperty("laserDetected", "false")
+            self.setProperty("strayLaser", "false")
+            self.setMinimumSize(110, 84)
             self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
             self._last_pixmap: Optional[QPixmap] = None
+            self._step_role: str = "idle"
+            self._laser_detected: bool = False
+            self._det_count: int = 0
+            self._last_fps: float = 0.0
+            self._full_target_text: str = ""
+            self._tracking_state: Dict[str, Any] = {}
+            self._last_visual_key: Optional[Tuple[str, bool, bool]] = None
+            self._last_track_key: Optional[Tuple[Any, ...]] = None
 
             layout = QVBoxLayout(self)
             layout.setContentsMargins(0, 0, 0, 0)
             layout.setSpacing(0)
 
+            # Dedicated 24px dark header bar outside the video pixels
+            self._header_bar = QFrame(self)
+            self._header_bar.setObjectName("cameraTileHeader")
+            self._header_bar.setFixedHeight(24)
+            hl = QHBoxLayout(self._header_bar)
+            hl.setContentsMargins(6, 0, 6, 0)
+            hl.setSpacing(5)
+
+            label_text = f"USB {usb_index} · Face {self.face}" if usb_index is not None else f"Face {self.face}"
+            self._face_lbl = QLabel(label_text, self._header_bar)
+            self._face_lbl.setObjectName("tileFaceLabel")
+            hl.addWidget(self._face_lbl)
+
+            self._role_badge = QLabel("", self._header_bar)
+            self._role_badge.setObjectName("tileRoleBadge")
+            self._role_badge.hide()
+            hl.addWidget(self._role_badge)
+
+            self._target_lbl = QLabel("", self._header_bar)
+            self._target_lbl.setObjectName("tileTargetLabel")
+            self._target_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            self._target_lbl.setMinimumWidth(0)
+            self._target_lbl.hide()
+            hl.addWidget(self._target_lbl, stretch=100)
+
+            hl.addStretch(1)
+
+            self._track_lbl = QLabel("", self._header_bar)
+            self._track_lbl.setObjectName("tileTrackBadge")
+            self._track_lbl.hide()
+            hl.addWidget(self._track_lbl)
+
+            self._fps_lbl = QLabel("-- fps", self._header_bar)
+            self._fps_lbl.setObjectName("tileFpsLabel")
+            hl.addWidget(self._fps_lbl)
+
+            layout.addWidget(self._header_bar)
+
             self.feed_label = QLabel()
             self.feed_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self.feed_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
-            self.feed_label.setMinimumSize(100, 72)
-            label_text = f"USB {usb_index} · Face {face}" if usb_index is not None else f"Face {face}"
+            self.feed_label.setMinimumSize(80, 56)
             self.feed_label.setText(f"{label_text}\nNO SIGNAL")
             self.feed_label.setStyleSheet(
                 "background-color: #0E1014; color: #FFFFFF; "
                 "font-family: 'Cascadia Mono', 'Consolas', monospace; font-size: 11.5px; font-weight: 600;"
             )
             self.feed_label.setToolTip(
-                "Cut-to-cut preview only. Laser ROIs run at full camera resolution and stay locked to frame pixels."
+                "Aspect-preserved live preview. Double-click tile to pin Solo 1×1 inspect."
             )
             layout.addWidget(self.feed_label, stretch=1)
-
-            self._face_lbl = QLabel(label_text, self)
-            self._face_lbl.setStyleSheet(
-                "background-color: rgba(14, 16, 20, 224); color: #FFFFFF; "
-                "border: 1px solid rgba(255, 255, 255, 58); "
-                "font-weight: 600; font-size: 10.5px; padding: 3px 7px; border-radius: 3px;"
-            )
-            self._face_lbl.adjustSize()
-            self._face_lbl.move(6, 6)
-
-            self._fps_lbl = QLabel("-- fps", self)
-            self._fps_lbl.setStyleSheet(
-                "background-color: rgba(14, 16, 20, 212); color: #F3F4F6; "
-                "border: 1px solid rgba(255, 255, 255, 36); "
-                "font-family: 'Cascadia Mono', 'Consolas', monospace; "
-                "font-size: 10px; font-weight: 600; padding: 2px 6px; border-radius: 3px;"
-            )
-            self._fps_lbl.adjustSize()
-            self._fps_lbl.move(6, 6 + self._face_lbl.height() + 4)
-
-            self._target_lbl = QLabel("", self)
-            self._target_lbl.hide()
 
         def set_usb_index(self, usb_index: Optional[int], assigned: bool = True) -> None:
             if not assigned:
@@ -238,41 +266,104 @@ if HAS_PYQT6:
             else:
                 text = f"Face {self.face}"
             self._face_lbl.setText(text)
-            self._face_lbl.adjustSize()
             if not assigned:
                 self._last_pixmap = None
                 self.feed_label.setPixmap(QPixmap())
                 self.feed_label.setText(f"{text}\nNO CAMERA")
                 self._fps_lbl.setText("—")
-                self._fps_lbl.adjustSize()
+
+        def _refresh_visual_state(self) -> None:
+            role = self._step_role or "idle"
+            has_laser = bool(self._laser_detected)
+            is_active = role != "idle"
+            laser_ok = is_active and has_laser
+            stray = (not is_active) and has_laser
+            visual_key = (role, laser_ok, stray)
+            if visual_key == self._last_visual_key:
+                return
+            self._last_visual_key = visual_key
+
+            self.setProperty("stepRole", role)
+            self.setProperty("laserDetected", "true" if laser_ok else "false")
+            self.setProperty("strayLaser", "true" if stray else "false")
+            _repolish(self)
+
+            if laser_ok:
+                self._role_badge.setText("LASER OK")
+                self._role_badge.setStyleSheet(
+                    "background-color: #143624; color: #4ADE80; border: 1px solid #22C55E; "
+                    "font-size: 9.5px; font-weight: 700; padding: 1px 5px; border-radius: 2px;"
+                )
+                self._role_badge.show()
+            elif stray:
+                self._role_badge.setText("STRAY")
+                self._role_badge.setStyleSheet(
+                    "background-color: #4A1818; color: #FCA5A5; border: 1px solid #EF4444; "
+                    "font-size: 9.5px; font-weight: 700; padding: 1px 5px; border-radius: 2px;"
+                )
+                self._role_badge.show()
+            elif role == "input":
+                self._role_badge.setText("INSERT")
+                self._role_badge.setStyleSheet(
+                    "background-color: #0F2E44; color: #38BDF8; border: 1px solid #38BDF8; "
+                    "font-size: 9.5px; font-weight: 700; padding: 1px 5px; border-radius: 2px;"
+                )
+                self._role_badge.show()
+            elif role == "output":
+                self._role_badge.setText("OUTPUT")
+                self._role_badge.setStyleSheet(
+                    "background-color: #3D2808; color: #FBBF24; border: 1px solid #F59E0B; "
+                    "font-size: 9.5px; font-weight: 700; padding: 1px 5px; border-radius: 2px;"
+                )
+                self._role_badge.show()
+            elif role == "both":
+                self._role_badge.setText("IN + OUT")
+                self._role_badge.setStyleSheet(
+                    "background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0F2E44, stop:1 #3D2808); "
+                    "color: #F8FAFC; border: 1px solid #38BDF8; "
+                    "font-size: 9.5px; font-weight: 700; padding: 1px 5px; border-radius: 2px;"
+                )
+                self._role_badge.show()
+            else:
+                self._role_badge.setText("")
+                self._role_badge.hide()
 
         def set_step_role(self, role: str) -> None:
-            self.setProperty("stepRole", role or "idle")
-            _repolish(self)
+            self._step_role = role or "idle"
+            self._refresh_visual_state()
 
         def set_target_label(self, hole_id: Optional[str] = None, role: str = "output") -> None:
             if hole_id:
-                self._target_lbl.setText(str(hole_id))
-                if role in ("input", "both"):
-                    bg = "rgba(0, 120, 212, 238)"
+                self._full_target_text = str(hole_id)
+                self._target_lbl.setToolTip(self._full_target_text)
+                if role == "input":
+                    fg = "#7DD3FC"
+                elif role == "both":
+                    fg = "#E0F2FE"
                 else:
-                    bg = "rgba(180, 114, 10, 238)"
+                    fg = "#FDE68A"
                 self._target_lbl.setStyleSheet(
-                    f"background-color: {bg}; color: #FFFFFF; "
-                    "border: 1px solid rgba(255, 255, 255, 72); "
-                    "font-weight: 600; font-size: 10.5px; padding: 3px 8px; border-radius: 3px;"
+                    f"color: {fg}; font-size: 10.5px; font-weight: 600; background: transparent;"
                 )
-                self._target_lbl.adjustSize()
                 self._target_lbl.show()
-                self._target_lbl.raise_()
-                self._reposition_target_lbl()
+                self._update_elided_target()
+                QTimer.singleShot(0, self._update_elided_target)
             else:
+                self._full_target_text = ""
+                self._target_lbl.setText("")
+                self._target_lbl.setToolTip("")
                 self._target_lbl.hide()
 
-        def _reposition_target_lbl(self) -> None:
-            w = self.width()
-            tw = self._target_lbl.width()
-            self._target_lbl.move(max(6, w - tw - 8), 6)
+        def _update_elided_target(self) -> None:
+            if not self._full_target_text:
+                return
+            avail = self._target_lbl.width()
+            if avail > 28:
+                fm = QFontMetrics(self._target_lbl.font())
+                elided = fm.elidedText(self._full_target_text, Qt.TextElideMode.ElideRight, avail - 4)
+                self._target_lbl.setText(elided)
+            else:
+                self._target_lbl.setText(self._full_target_text)
 
         def _render_scaled_pixmap(self) -> None:
             if self._last_pixmap is None or self._last_pixmap.isNull():
@@ -282,7 +373,7 @@ if HAS_PYQT6:
             if w < 10 or h < 10:
                 return
             scaled = self._last_pixmap.scaled(
-                w, h, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation
+                w, h, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
             )
             self.feed_label.setPixmap(scaled)
 
@@ -297,22 +388,90 @@ if HAS_PYQT6:
                 qimg = QImage(rgb.data, fw, fh, 3 * fw, QImage.Format.Format_RGB888).copy()
             self._last_pixmap = QPixmap.fromImage(qimg)
             self._render_scaled_pixmap()
-            self._face_lbl.raise_()
-            self._fps_lbl.raise_()
-            if self._target_lbl.isVisible():
-                self._target_lbl.raise_()
 
-        def update_stats(self, fps: float, det_count: int) -> None:  # noqa: ARG002
-            self._fps_lbl.setText(f"{fps:.1f} fps")
-            self._fps_lbl.adjustSize()
+        def update_stats(self, fps: float, det_count: int) -> None:
+            self._last_fps = float(fps)
+            self._det_count = int(det_count)
+            self._laser_detected = self._det_count > 0
+            self._fps_lbl.setText(f"{self._last_fps:.1f} fps")
+            self._refresh_visual_state()
+
+        def update_tracking(self, tracking: Dict[str, Any]) -> None:
+            info = dict(tracking or {})
+            self._tracking_state = info
+            enabled = bool(info.get("enabled", False))
+            state = str(info.get("state") or "off").strip().lower()
+            if not enabled or state in ("off", "no_ref"):
+                if self._last_track_key != ("hidden",):
+                    self._last_track_key = ("hidden",)
+                    self._track_lbl.setText("")
+                    self._track_lbl.setToolTip("")
+                    self._track_lbl.hide()
+                return
+            dx = float(info.get("dx", 0.0) or 0.0)
+            dy = float(info.get("dy", 0.0) or 0.0)
+            dtheta = float(info.get("dtheta_deg", 0.0) or 0.0)
+            conf = float(info.get("confidence", 0.0) or 0.0)
+            if not math.isfinite(dx):
+                dx = 0.0
+            if not math.isfinite(dy):
+                dy = 0.0
+            if not math.isfinite(dtheta):
+                dtheta = 0.0
+            if not math.isfinite(conf):
+                conf = 0.0
+            inliers = int(info.get("inliers", 0) or 0)
+            method = str(info.get("method") or "")
+            ix, iy = int(round(dx)), int(round(dy))
+            tip = (
+                f"Tracking {state.upper()} ({method or 'auto'}): "
+                f"dx={dx:+.1f}px, dy={dy:+.1f}px, dtheta={dtheta:+.2f} deg, "
+                f"conf={conf:.2f}, inliers={inliers}"
+            )
+            self._track_lbl.setToolTip(tip)
+            track_key = (state, ix if state == "locked" else 0, iy if state == "locked" else 0)
+            if track_key == self._last_track_key:
+                return
+            self._last_track_key = track_key
+            if state == "locked":
+                self._track_lbl.setText(f"{ix:+d},{iy:+d}px")
+                self._track_lbl.setStyleSheet(
+                    "background-color: #143624; color: #4ADE80; border: 1px solid #22C55E; "
+                    "font-family: 'Cascadia Mono', 'Consolas', monospace; "
+                    "font-size: 9.5px; font-weight: 700; padding: 1px 5px; border-radius: 2px;"
+                )
+            elif state == "frozen":
+                self._track_lbl.setText("HOLD")
+                self._track_lbl.setStyleSheet(
+                    "background-color: #3D2808; color: #FBBF24; border: 1px solid #F59E0B; "
+                    "font-family: 'Cascadia Mono', 'Consolas', monospace; "
+                    "font-size: 9.5px; font-weight: 700; padding: 1px 5px; border-radius: 2px;"
+                )
+            elif state == "out_of_range":
+                self._track_lbl.setText("LIMIT")
+                self._track_lbl.setStyleSheet(
+                    "background-color: #4A1818; color: #FCA5A5; border: 1px solid #EF4444; "
+                    "font-family: 'Cascadia Mono', 'Consolas', monospace; "
+                    "font-size: 9.5px; font-weight: 700; padding: 1px 5px; border-radius: 2px;"
+                )
+            else:
+                self._track_lbl.setText("LOST")
+                self._track_lbl.setStyleSheet(
+                    "background-color: #4A1818; color: #FCA5A5; border: 1px solid #EF4444; "
+                    "font-family: 'Cascadia Mono', 'Consolas', monospace; "
+                    "font-size: 9.5px; font-weight: 700; padding: 1px 5px; border-radius: 2px;"
+                )
+            self._track_lbl.show()
+
+        def mouseDoubleClickEvent(self, event) -> None:
+            if event.button() == Qt.MouseButton.LeftButton:
+                self.sig_toggle_solo.emit(self.face)
+            super().mouseDoubleClickEvent(event)
 
         def resizeEvent(self, event) -> None:
             super().resizeEvent(event)
             self._render_scaled_pixmap()
-            self._face_lbl.move(6, 6)
-            self._fps_lbl.move(6, 6 + self._face_lbl.height() + 4)
-            if self._target_lbl.isVisible():
-                self._reposition_target_lbl()
+            self._update_elided_target()
 
     # ──────────────────────────────────────────────
     # StepListPanel (Left Column on Page 4)
@@ -2394,6 +2553,10 @@ if HAS_PYQT6:
             self._voice_enabled = True
             self._camera_layout_mode = "grid"  # "grid" | "focus"
             self._active_step_faces: List[str] = []
+            self._idle_rail_visible: bool = True
+            self._solo_face: Optional[str] = None
+            self._tracking_enabled: bool = True
+            self._face_health: Dict[str, Tuple[float, int]] = {f: (0.0, 0) for f in "ABCDEF"}
 
             central = QWidget()
             self.setCentralWidget(central)
@@ -2625,20 +2788,70 @@ if HAS_PYQT6:
             right_panel = QFrame()
             right_panel.setObjectName("cameraWorkspace")
             right_layout = QVBoxLayout(right_panel)
-            right_layout.setContentsMargins(6, 6, 6, 6)
-            right_layout.setSpacing(6)
+            right_layout.setContentsMargins(6, 5, 6, 6)
+            right_layout.setSpacing(5)
+
+            # Camera Stage Top Bar: legend + tracking controls + idle rail toggle
+            stage_hdr = QFrame()
+            stage_hdr.setObjectName("cameraStageHeader")
+            shl = QHBoxLayout(stage_hdr)
+            shl.setContentsMargins(2, 0, 2, 0)
+            shl.setSpacing(6)
 
             legend = QLabel(
-                "<span style='color:#38BDF8;font-weight:700;'>● Cyan</span> Insert face"
-                " &nbsp;&nbsp;·&nbsp;&nbsp; "
-                "<span style='color:#F59E0B;font-weight:700;'>● Amber</span> Expected light-out face"
-                " &nbsp;&nbsp;·&nbsp;&nbsp; "
-                "<span style='color:#4ADE80;font-weight:700;'>● Green</span> Laser detected"
+                "<span style='color:#38BDF8;font-weight:700;'>● Cyan</span> Insert"
+                " &nbsp;·&nbsp; "
+                "<span style='color:#F59E0B;font-weight:700;'>● Amber</span> Output"
+                " &nbsp;·&nbsp; "
+                "<span style='color:#4ADE80;font-weight:700;'>● Green</span> Laser"
+                " &nbsp;·&nbsp; "
+                "<span style='color:#F87171;font-weight:700;'>● Red</span> Stray"
             )
             legend.setObjectName("cameraLegend")
             legend.setTextFormat(Qt.TextFormat.RichText)
-            legend.setWordWrap(True)
-            right_layout.addWidget(legend)
+            shl.addWidget(legend)
+            shl.addStretch(1)
+
+            self.btn_track_toggle = self._make_btn("Track: On", "stageBtn", self._on_toggle_tracking, enabled=True)
+            self.btn_track_toggle.setProperty("active", "true")
+            self.btn_track_toggle.setToolTip("Toggle real-time manifold shift tracking on all cameras")
+            self.btn_lock_ref = self._make_btn("Lock Ref", "stageBtn", self._on_lock_reference, enabled=True)
+            self.btn_lock_ref.setToolTip("Lock current manifold view as tracking reference on all cameras")
+            self.btn_reset_track = self._make_btn("Reset", "stageBtn", self._on_reset_tracking, enabled=True)
+            self.btn_reset_track.setToolTip("Reset live tracking offset to zero on all cameras")
+            shl.addWidget(self.btn_track_toggle)
+            shl.addWidget(self.btn_lock_ref)
+            shl.addWidget(self.btn_reset_track)
+
+            self._stage_sep = QFrame()
+            self._stage_sep.setFixedSize(1, 16)
+            self._stage_sep.setStyleSheet("background-color: #333945; border: none;")
+            self._stage_sep.hide()
+            shl.addWidget(self._stage_sep)
+
+            self.btn_idle_rail = self._make_btn("Idle: Rail", "stageBtn", self._on_toggle_idle_rail, enabled=True)
+            self.btn_idle_rail.setProperty("railActive", "true")
+            self.btn_idle_rail.setToolTip("Toggle live idle thumbnails vs compact 28px stray-laser health bar")
+            self.btn_idle_rail.hide()
+            shl.addWidget(self.btn_idle_rail)
+            right_layout.addWidget(stage_hdr)
+
+            # Solo Pin Banner (shown when a tile is pinned to Solo 1x1 Inspect)
+            self.solo_banner = QFrame()
+            self.solo_banner.setObjectName("soloBanner")
+            self.solo_banner.setFixedHeight(28)
+            sbl_solo = QHBoxLayout(self.solo_banner)
+            sbl_solo.setContentsMargins(10, 0, 8, 0)
+            sbl_solo.setSpacing(8)
+            self.solo_banner_lbl = QLabel("")
+            self.solo_banner_lbl.setObjectName("soloBannerText")
+            self.btn_unpin_solo = self._make_btn("Unpin", "stageBtn", self.exit_solo_mode, enabled=True)
+            self.btn_unpin_solo.setToolTip("Exit Solo 1×1 inspect (Esc)")
+            sbl_solo.addWidget(self.solo_banner_lbl)
+            sbl_solo.addStretch(1)
+            sbl_solo.addWidget(self.btn_unpin_solo)
+            self.solo_banner.hide()
+            right_layout.addWidget(self.solo_banner)
 
             self.camera_grid_frame = QFrame()
             self.camera_grid_frame.setObjectName("cameraGridFrame")
@@ -2647,16 +2860,46 @@ if HAS_PYQT6:
             self.camera_grid.setSpacing(4)
             right_layout.addWidget(self.camera_grid_frame, stretch=1)
 
+            # Compact 28px Idle Health Pill Bar (shown when Idle Rail is OFF or in Solo mode)
+            self.idle_pill_bar = QFrame()
+            self.idle_pill_bar.setObjectName("idlePillBar")
+            self.idle_pill_bar.setFixedHeight(28)
+            ipl = QHBoxLayout(self.idle_pill_bar)
+            ipl.setContentsMargins(8, 0, 8, 0)
+            ipl.setSpacing(6)
+            self._idle_pill_title = QLabel("Idle faces:")
+            self._idle_pill_title.setObjectName("idlePillTitle")
+            ipl.addWidget(self._idle_pill_title)
+            self._idle_pills: Dict[str, QPushButton] = {}
+            for face in "ABCDEF":
+                pill = QPushButton(f"Face {face} · -- fps")
+                pill.setObjectName("idleHealthPill")
+                pill.setProperty("strayLaser", "false")
+                pill.setProperty("laserDetected", "false")
+                pill.setCursor(Qt.CursorShape.PointingHandCursor)
+                pill.setToolTip(f"Click to pin Face {face} in Solo 1×1 inspect")
+                pill.clicked.connect(lambda _=False, f=face: self.toggle_solo_face(f))
+                pill.hide()
+                ipl.addWidget(pill)
+                self._idle_pills[face] = pill
+            ipl.addStretch(1)
+            self.idle_pill_bar.hide()
+            right_layout.addWidget(self.idle_pill_bar)
+
             body_layout.addWidget(right_panel, stretch=1)
             root.addWidget(body, stretch=1)
 
             self.camera_widgets: Dict[str, CameraWidget] = {}
             for face in "ABCDEF":
-                cw = CameraWidget(face, usb_index=self._face_to_index.get(face))
+                cw = CameraWidget(face, usb_index=self._face_to_index.get(face), parent=self.camera_grid_frame)
+                cw.sig_toggle_solo.connect(self.toggle_solo_face)
                 self.camera_widgets[f"CAM_{face}"] = cw
             self._current_hero = None
             self._laid_out_faces = None
             self._layout_cameras()
+
+            self._esc_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
+            self._esc_shortcut.activated.connect(self._on_escape_shortcut)
 
             # ── BAR 3: Persistent Native Bottom Status Bar (26px) ──
             self.status_bar = QFrame()
@@ -2732,6 +2975,7 @@ if HAS_PYQT6:
             self.btn_cam_grid.setIcon(make_svg_icon("grid", c["ink"], 13))
             self.btn_cam_focus.setIcon(make_svg_icon("focus", c["ink"], 13))
             self.btn_start_screen.setIcon(make_svg_icon("home", c["ink"], 13))
+            self._refresh_stage_button_icons()
             self._update_status_bar()
             self._refresh_start_page_status()
 
@@ -3089,10 +3333,22 @@ if HAS_PYQT6:
 
         def _lock_live_bar(self, locked: bool) -> None:
             if locked:
-                for b in (self.btn_start, self.btn_stop, self.btn_pause, self.btn_resume, self.btn_override, self.btn_start_screen):
+                for b in (
+                    self.btn_start,
+                    self.btn_stop,
+                    self.btn_pause,
+                    self.btn_resume,
+                    self.btn_override,
+                    self.btn_start_screen,
+                    self.btn_track_toggle,
+                    self.btn_lock_ref,
+                    self.btn_reset_track,
+                ):
                     b.setEnabled(False)
                 return
             self.btn_start_screen.setEnabled(True)
+            for b in (self.btn_track_toggle, self.btn_lock_ref, self.btn_reset_track):
+                b.setEnabled(True)
             if self._cameras_ready and not self.btn_stop.isEnabled():
                 self.btn_start.setEnabled(True)
 
@@ -3310,15 +3566,101 @@ if HAS_PYQT6:
         def _tick_clock(self) -> None:
             self.clock_lbl.setText(datetime.now().strftime("%H:%M:%S"))
 
+        def _refresh_stage_button_icons(self) -> None:
+            self.btn_track_toggle.setIcon(
+                make_svg_icon("crosshair", "#4ADE80" if self._tracking_enabled else "#D1D5DB", 12)
+            )
+            self.btn_lock_ref.setIcon(make_svg_icon("lock", "#D1D5DB", 12))
+            self.btn_reset_track.setIcon(make_svg_icon("refresh", "#D1D5DB", 12))
+            self.btn_idle_rail.setIcon(
+                make_svg_icon("layers", "#7DD3FC" if self._idle_rail_visible else "#D1D5DB", 12)
+            )
+            self.btn_unpin_solo.setIcon(make_svg_icon("x", "#D1D5DB", 12))
+
         def set_camera_layout_mode(self, mode: str) -> None:
             m = "focus" if mode == "focus" else "grid"
             self._camera_layout_mode = m
+            self._solo_face = None
             self.btn_cam_grid.setProperty("active", "true" if m == "grid" else "false")
             self.btn_cam_focus.setProperty("active", "true" if m == "focus" else "false")
             _repolish(self.btn_cam_grid)
             _repolish(self.btn_cam_focus)
+            self.btn_idle_rail.setVisible(m == "focus")
+            self._stage_sep.setVisible(m == "focus")
             self._laid_out_faces = None
             self._layout_cameras()
+
+        def set_idle_rail_visible(self, visible: bool) -> None:
+            self._idle_rail_visible = bool(visible)
+            self.btn_idle_rail.setText("Idle: Rail" if self._idle_rail_visible else "Idle: Bar")
+            self.btn_idle_rail.setProperty("railActive", "true" if self._idle_rail_visible else "false")
+            _repolish(self.btn_idle_rail)
+            self._refresh_stage_button_icons()
+            self._laid_out_faces = None
+            self._layout_cameras()
+
+        def _on_toggle_idle_rail(self) -> None:
+            self.set_idle_rail_visible(not self._idle_rail_visible)
+
+        def toggle_solo_face(self, face: str) -> None:
+            f = str(face or "").upper()
+            if f not in "ABCDEF":
+                return
+            self._solo_face = None if self._solo_face == f else f
+            self._laid_out_faces = None
+            self._layout_cameras()
+
+        def exit_solo_mode(self) -> None:
+            if self._solo_face is None:
+                return
+            self._solo_face = None
+            self._laid_out_faces = None
+            self._layout_cameras()
+
+        def _on_escape_shortcut(self) -> None:
+            if self._solo_face is not None and self.stacked_widget.currentIndex() == 4:
+                self.exit_solo_mode()
+
+        def _refresh_idle_pill(self, face: str) -> None:
+            f = str(face or "").upper()
+            pill = self._idle_pills.get(f)
+            if pill is None:
+                return
+            fps, det_count = self._face_health.get(f, (0.0, 0))
+            is_active = f in self._active_step_faces
+            has_laser = det_count > 0
+            stray = has_laser and not is_active
+            laser_ok = has_laser and is_active
+            if stray:
+                pill.setText(f"Face {f} · STRAY")
+            elif laser_ok:
+                pill.setText(f"Face {f} · LASER")
+            elif fps > 0.0:
+                pill.setText(f"Face {f} · {fps:.1f} fps")
+            else:
+                pill.setText(f"Face {f} · -- fps")
+            pill.setProperty("strayLaser", "true" if stray else "false")
+            pill.setProperty("laserDetected", "true" if laser_ok else "false")
+            _repolish(pill)
+
+        def _refresh_idle_pill_bar(self, hidden_faces: List[str], solo_mode: bool = False) -> None:
+            if not hidden_faces:
+                self.idle_pill_bar.hide()
+                for pill in self._idle_pills.values():
+                    pill.hide()
+                return
+            self._idle_pill_title.setText("Other faces:" if solo_mode else "Idle faces:")
+            hidden_set = set(hidden_faces)
+            for face in "ABCDEF":
+                pill = self._idle_pills.get(face)
+                if pill is None:
+                    continue
+                if face in hidden_set:
+                    self._refresh_idle_pill(face)
+                    pill.show()
+                else:
+                    pill.hide()
+            self.idle_pill_bar.show()
 
         def enabled_faces(self) -> List[str]:
             source = self._cameras_list or self._all_camera_configs()
@@ -3341,90 +3683,173 @@ if HAS_PYQT6:
             faces = ["A", "B", "C", "D", "E", "F"]
             active = [f for f in self._active_step_faces if f in faces]
             mode = self._camera_layout_mode
-            signature = (mode, tuple(active)) if mode == "focus" else ("grid", tuple(faces))
+            solo = self._solo_face if self._solo_face in faces else None
+            rail = bool(self._idle_rail_visible)
+            signature = (mode, tuple(active), solo, rail)
             if signature == self._laid_out_faces:
                 return
 
             while self.camera_grid.count():
                 item = self.camera_grid.takeAt(0)
-                if item.widget():
-                    item.widget().setParent(None)
+                w = item.widget()
+                if w is not None:
+                    w.hide()
+            for cw in self.camera_widgets.values():
+                cw.hide()
 
             for r in range(6):
                 self.camera_grid.setRowStretch(r, 0)
             for col in range(6):
                 self.camera_grid.setColumnStretch(col, 0)
 
-            if mode == "focus" and active:
+            if solo is not None:
+                # Solo 1x1 Inspect mode: single pinned face takes full stage
+                self.solo_banner_lbl.setText(
+                    f"Pinned: Face {solo}  (Double-click tile or press Esc to return)"
+                )
+                self.solo_banner.show()
+                self.camera_grid.setRowStretch(0, 1)
+                self.camera_grid.setColumnStretch(0, 1)
+                cw = self.camera_widgets.get(f"CAM_{solo}")
+                if cw:
+                    self.camera_grid.addWidget(cw, 0, 0, 1, 1)
+                    cw.setVisible(True)
+                other_faces = [f for f in faces if f != solo]
+                self._refresh_idle_pill_bar(other_faces, solo_mode=True)
+            elif mode == "focus" and active:
+                self.solo_banner.hide()
                 idle = [f for f in faces if f not in active]
-                if len(active) == 2 and len(idle) == 4:
-                    # Landscape-preserving 2-active focus: 2 large stacked feeds on left (~63%), 4 idle stacked on right (~37%)
-                    self.camera_grid.setColumnStretch(0, 17)
-                    self.camera_grid.setColumnStretch(1, 10)
-                    for r in range(4):
-                        self.camera_grid.setRowStretch(r, 1)
-                    for idx, face in enumerate(active):
-                        cw = self.camera_widgets.get(f"CAM_{face}")
-                        if cw:
-                            self.camera_grid.addWidget(cw, idx * 2, 0, 2, 1)
-                            cw.setVisible(True)
-                    for idx, face in enumerate(idle):
-                        cw = self.camera_widgets.get(f"CAM_{face}")
-                        if cw:
-                            self.camera_grid.addWidget(cw, idx, 1, 1, 1)
-                            cw.setVisible(True)
-                elif len(active) == 1:
-                    # Single hero on top (60% height), remaining 5 in 2 landscape sub-rows below (40%)
-                    self.camera_grid.setRowStretch(0, 6)
-                    self.camera_grid.setRowStretch(1, 2)
-                    self.camera_grid.setRowStretch(2, 2)
-                    for c_idx in range(6):
-                        self.camera_grid.setColumnStretch(c_idx, 1)
-                    hero_cw = self.camera_widgets.get(f"CAM_{active[0]}")
-                    if hero_cw:
-                        self.camera_grid.addWidget(hero_cw, 0, 0, 1, 6)
-                        hero_cw.setVisible(True)
-                    for idx, face in enumerate(idle[:3]):
-                        cw = self.camera_widgets.get(f"CAM_{face}")
-                        if cw:
-                            self.camera_grid.addWidget(cw, 1, idx * 2, 1, 2)
-                            cw.setVisible(True)
-                    rem = idle[3:]
-                    for idx, face in enumerate(rem):
-                        cw = self.camera_widgets.get(f"CAM_{face}")
-                        if cw:
-                            c_start = (idx * 6) // len(rem)
-                            c_end = ((idx + 1) * 6) // len(rem)
-                            self.camera_grid.addWidget(cw, 2, c_start, 1, max(1, c_end - c_start))
-                            cw.setVisible(True)
-                else:
-                    # 3+ active faces: promote active row on top (3:2) and idle faces below
-                    self.camera_grid.setRowStretch(0, 3)
-                    self.camera_grid.setRowStretch(1, 2)
-                    total_cols = 6
-                    for c_idx in range(total_cols):
-                        self.camera_grid.setColumnStretch(c_idx, 1)
-                    top_n = len(active)
-                    for idx, face in enumerate(active):
-                        cw = self.camera_widgets.get(f"CAM_{face}")
-                        if not cw:
-                            continue
-                        c_start = (idx * total_cols) // top_n
-                        c_end = ((idx + 1) * total_cols) // top_n
-                        self.camera_grid.addWidget(cw, 0, c_start, 1, max(1, c_end - c_start))
-                        cw.setVisible(True)
-                    if idle:
-                        bot_n = len(idle)
+                n_act = len(active)
+                if rail:
+                    self._refresh_idle_pill_bar([], solo_mode=False)
+                    if n_act == 1:
+                        # 1 active: 1x1 hero on top (stretch 3), 5 idle tiles evenly across bottom row (stretch 1)
+                        self.camera_grid.setRowStretch(0, 3)
+                        self.camera_grid.setRowStretch(1, 1)
+                        for c_idx in range(5):
+                            self.camera_grid.setColumnStretch(c_idx, 1)
+                        hero_cw = self.camera_widgets.get(f"CAM_{active[0]}")
+                        if hero_cw:
+                            self.camera_grid.addWidget(hero_cw, 0, 0, 1, 5)
+                            hero_cw.setVisible(True)
                         for idx, face in enumerate(idle):
                             cw = self.camera_widgets.get(f"CAM_{face}")
-                            if not cw:
-                                continue
-                            c_start = (idx * total_cols) // bot_n
-                            c_end = ((idx + 1) * total_cols) // bot_n
-                            self.camera_grid.addWidget(cw, 1, c_start, 1, max(1, c_end - c_start))
+                            if cw:
+                                self.camera_grid.addWidget(cw, 1, idx, 1, 1)
+                                cw.setVisible(True)
+                    elif n_act == 2:
+                        # 2 active: left col (stretch 17) = 2 stacked, right col (stretch 10) = 4 idle stacked
+                        self.camera_grid.setColumnStretch(0, 17)
+                        self.camera_grid.setColumnStretch(1, 10)
+                        for r in range(4):
+                            self.camera_grid.setRowStretch(r, 1)
+                        for idx, face in enumerate(active):
+                            cw = self.camera_widgets.get(f"CAM_{face}")
+                            if cw:
+                                self.camera_grid.addWidget(cw, idx * 2, 0, 2, 1)
+                                cw.setVisible(True)
+                        for idx, face in enumerate(idle):
+                            cw = self.camera_widgets.get(f"CAM_{face}")
+                            if cw:
+                                self.camera_grid.addWidget(cw, idx, 1, 1, 1)
+                                cw.setVisible(True)
+                    elif n_act == 3:
+                        # 3 active: top 2x2 (rows 0-1, equal stretch 3; slot (1,1) empty matte), bottom row = 3 idle across 6 cols
+                        self.camera_grid.setRowStretch(0, 3)
+                        self.camera_grid.setRowStretch(1, 3)
+                        self.camera_grid.setRowStretch(2, 1)
+                        for c_idx in range(6):
+                            self.camera_grid.setColumnStretch(c_idx, 1)
+                        positions = [(0, 0, 1, 3), (0, 3, 1, 3), (1, 0, 1, 3)]
+                        for face, (r, c, rs, cs) in zip(active, positions):
+                            cw = self.camera_widgets.get(f"CAM_{face}")
+                            if cw:
+                                self.camera_grid.addWidget(cw, r, c, rs, cs)
+                                cw.setVisible(True)
+                        for idx, face in enumerate(idle):
+                            cw = self.camera_widgets.get(f"CAM_{face}")
+                            if cw:
+                                self.camera_grid.addWidget(cw, 2, idx * 2, 1, 2)
+                                cw.setVisible(True)
+                    elif n_act == 4:
+                        # 4 active: top 2x2 equal widths (rows 0-1, stretch 3), bottom row = 2 idle (row 2, stretch 1)
+                        self.camera_grid.setRowStretch(0, 3)
+                        self.camera_grid.setRowStretch(1, 3)
+                        self.camera_grid.setRowStretch(2, 1)
+                        self.camera_grid.setColumnStretch(0, 1)
+                        self.camera_grid.setColumnStretch(1, 1)
+                        for idx, face in enumerate(active):
+                            cw = self.camera_widgets.get(f"CAM_{face}")
+                            if cw:
+                                r, c = divmod(idx, 2)
+                                self.camera_grid.addWidget(cw, r, c, 1, 1)
+                                cw.setVisible(True)
+                        for idx, face in enumerate(idle):
+                            cw = self.camera_widgets.get(f"CAM_{face}")
+                            if cw:
+                                self.camera_grid.addWidget(cw, 2, idx, 1, 1)
+                                cw.setVisible(True)
+                    else:
+                        # 5-6 active: clean 2x3 equal grid (active faces first)
+                        for col in range(2):
+                            self.camera_grid.setColumnStretch(col, 1)
+                        for row in range(3):
+                            self.camera_grid.setRowStretch(row, 1)
+                        ordered = active + idle
+                        for idx, face in enumerate(ordered):
+                            cw = self.camera_widgets.get(f"CAM_{face}")
+                            if cw:
+                                r, c = divmod(idx, 2)
+                                self.camera_grid.addWidget(cw, r, c, 1, 1)
+                                cw.setVisible(True)
+                else:
+                    # Compact 28px Idle Health Pill Bar mode: active cameras get 100% of stage
+                    if n_act == 1:
+                        self.camera_grid.setRowStretch(0, 1)
+                        self.camera_grid.setColumnStretch(0, 1)
+                        cw = self.camera_widgets.get(f"CAM_{active[0]}")
+                        if cw:
+                            self.camera_grid.addWidget(cw, 0, 0, 1, 1)
                             cw.setVisible(True)
+                    elif n_act == 2:
+                        # 1 col x 2 rows stacked landscape
+                        self.camera_grid.setColumnStretch(0, 1)
+                        self.camera_grid.setRowStretch(0, 1)
+                        self.camera_grid.setRowStretch(1, 1)
+                        for idx, face in enumerate(active):
+                            cw = self.camera_widgets.get(f"CAM_{face}")
+                            if cw:
+                                self.camera_grid.addWidget(cw, idx, 0, 1, 1)
+                                cw.setVisible(True)
+                    elif n_act in (3, 4):
+                        # 2x2 equal grid
+                        for col in range(2):
+                            self.camera_grid.setColumnStretch(col, 1)
+                        for row in range(2):
+                            self.camera_grid.setRowStretch(row, 1)
+                        for idx, face in enumerate(active):
+                            cw = self.camera_widgets.get(f"CAM_{face}")
+                            if cw:
+                                r, c = divmod(idx, 2)
+                                self.camera_grid.addWidget(cw, r, c, 1, 1)
+                                cw.setVisible(True)
+                    else:
+                        # 5-6 active: 2x3 equal grid
+                        for col in range(2):
+                            self.camera_grid.setColumnStretch(col, 1)
+                        for row in range(3):
+                            self.camera_grid.setRowStretch(row, 1)
+                        for idx, face in enumerate(active):
+                            cw = self.camera_widgets.get(f"CAM_{face}")
+                            if cw:
+                                r, c = divmod(idx, 2)
+                                self.camera_grid.addWidget(cw, r, c, 1, 1)
+                                cw.setVisible(True)
+                    self._refresh_idle_pill_bar(idle, solo_mode=False)
             else:
-                # 2 columns × 3 rows: landscape-matched cells so 16:10 feeds display cut-to-cut with minimal stretch
+                # Classic equal Grid 2x3 (2 cols x 3 rows, all 6 visible)
+                self.solo_banner.hide()
+                self._refresh_idle_pill_bar([], solo_mode=False)
                 for col in range(2):
                     self.camera_grid.setColumnStretch(col, 1)
                 for row in range(3):
@@ -3434,7 +3859,7 @@ if HAS_PYQT6:
                     if not cw:
                         continue
                     row, col = divmod(index, 2)
-                    self.camera_grid.addWidget(cw, row, col)
+                    self.camera_grid.addWidget(cw, row, col, 1, 1)
                     cw.setVisible(True)
 
             self._laid_out_faces = signature
@@ -3465,6 +3890,23 @@ if HAS_PYQT6:
             self._handshake_active = False
             self._cameras_ready = False
             self._roi_session_open = False
+            self._solo_face = None
+            self._active_step_faces = []
+            self._tracking_enabled = True
+            self.btn_track_toggle.setText("Track: On")
+            self.btn_track_toggle.setProperty("active", "true")
+            _repolish(self.btn_track_toggle)
+            self._refresh_stage_button_icons()
+            self._face_health = {f: (0.0, 0) for f in "ABCDEF"}
+            for f, cw in ((f, self.camera_widgets.get(f"CAM_{f}")) for f in "ABCDEF"):
+                if cw is not None:
+                    cw.set_step_role("idle")
+                    cw.set_target_label(None)
+                    cw.update_stats(0.0, 0)
+                    cw.update_tracking({"enabled": False, "state": "off"})
+                self._refresh_idle_pill(f)
+            self._laid_out_faces = None
+            self._layout_cameras()
             self.unbind_worker_ipc()
             if self._busy_overlay is not None:
                 self._busy_overlay.clear()
@@ -3574,6 +4016,8 @@ if HAS_PYQT6:
                 self._active_step_faces = active_order
                 if self._camera_layout_mode == "focus":
                     self._layout_cameras()
+                for f in "ABCDEF":
+                    self._refresh_idle_pill(f)
 
                 for face, cw in ((f, self.camera_widgets.get(f"CAM_{f}")) for f in "ABCDEF"):
                     if not cw:
@@ -3642,8 +4086,19 @@ if HAS_PYQT6:
 
         def update_health(self, camera_id: str, fps: float, det_count: int) -> None:
             w = self.camera_widgets.get(camera_id)
+            if w is None and camera_id:
+                w = self.camera_widgets.get(f"CAM_{str(camera_id).upper()}")
             if w:
                 w.update_stats(fps, det_count)
+                self._face_health[w.face] = (float(fps), int(det_count))
+                self._refresh_idle_pill(w.face)
+
+        def update_tracking(self, camera_id: str, tracking: Dict[str, Any]) -> None:
+            w = self.camera_widgets.get(camera_id)
+            if w is None and camera_id:
+                w = self.camera_widgets.get(f"CAM_{str(camera_id).upper()}")
+            if w:
+                w.update_tracking(tracking)
 
         def update_result(self, result: Dict[str, Any]) -> None:
             self._session_records.append(dict(result))
@@ -3716,6 +4171,34 @@ if HAS_PYQT6:
             )
             self.sig_voice_toggled.emit(self._voice_enabled)
 
+        def _send_worker_command(self, payload: Dict[str, Any]) -> None:
+            sent_ids: Set[int] = set()
+            for face in "ABCDEF":
+                q = self._queue_for_face(face)
+                if q is None or id(q) in sent_ids:
+                    continue
+                sent_ids.add(id(q))
+                try:
+                    q.put_nowait(dict(payload))
+                except Exception:
+                    pass
+
+        def _on_toggle_tracking(self) -> None:
+            self._tracking_enabled = not self._tracking_enabled
+            self.btn_track_toggle.setText("Track: On" if self._tracking_enabled else "Track: Off")
+            self.btn_track_toggle.setProperty("active", "true" if self._tracking_enabled else "false")
+            _repolish(self.btn_track_toggle)
+            self._refresh_stage_button_icons()
+            self._send_worker_command({"action": "set_tracking", "enabled": self._tracking_enabled})
+
+        def _on_lock_reference(self) -> None:
+            self._send_worker_command({"action": "lock_reference", "persist": True})
+            self.status_left.setText("Reference locked on active cameras")
+
+        def _on_reset_tracking(self) -> None:
+            self._send_worker_command({"action": "reset_offset"})
+            self.status_left.setText("Tracking offset reset to 0 px")
+
         def _tell_workers_highlights(
             self, inputs_by_face: Dict[str, List[str]], outputs_by_face: Dict[str, List[str]]
         ) -> None:
@@ -3737,15 +4220,25 @@ if HAS_PYQT6:
             key = str(face).upper()
             if key in queues:
                 return queues[key]
+            cam_key = f"CAM_{key}"
+            if cam_key in queues:
+                return queues[cam_key]
             for name, q in queues.items():
-                if str(name).upper() == key:
+                norm = str(name).upper()
+                if norm == key or norm == cam_key:
                     return q
             return None
 
         def _clear_hole_highlights(self) -> None:
-            for cw in self.camera_widgets.values():
-                cw.set_step_role("idle")
-                cw.set_target_label(None)
+            self._active_step_faces = []
+            for f in "ABCDEF":
+                cw = self.camera_widgets.get(f"CAM_{f}")
+                if cw is not None:
+                    cw.set_step_role("idle")
+                    cw.set_target_label(None)
+                self._refresh_idle_pill(f)
+            if self._camera_layout_mode == "focus":
+                self._layout_cameras()
             self._tell_workers_highlights({}, {})
 
         def _on_stop(self) -> None:
@@ -3826,6 +4319,9 @@ class OpenCVDashboard:
         self._frames[camera_id] = frame
 
     def update_health(self, camera_id: str, fps: float, det_count: int):
+        pass
+
+    def update_tracking(self, camera_id: str, tracking: Dict[str, Any]):
         pass
 
     def update_result(self, result: Dict[str, Any]):

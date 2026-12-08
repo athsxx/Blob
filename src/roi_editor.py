@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from PyQt6.QtCore import Qt, QRect, QPoint, QTimer, pyqtSignal
+from PyQt6.QtCore import Qt, QPoint, QPointF, QRect, QRectF, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QBrush,
     QColor,
@@ -29,6 +29,7 @@ from PyQt6.QtGui import (
     QMouseEvent,
     QPainter,
     QPen,
+    QWheelEvent,
 )
 from PyQt6.QtWidgets import (
     QComboBox,
@@ -48,6 +49,7 @@ from PyQt6.QtWidgets import (
 
 from capture_profile import load_capture_profile
 from config_loader import (
+    face_ref_image_basename,
     face_roi_basename,
     hole_ids_for_face,
     load_rules,
@@ -61,23 +63,40 @@ SNAPSHOT_TIMEOUT_S = 5.0
 APPLY_TIMEOUT_S = 3.0
 FACE_ORDER = "ABCDEF"
 DEFAULT_AXIS = 40.0
+DEFAULT_PLACE_RADIUS = 20.0
+PLACE_RADIUS_MIN = 14.0
+PLACE_RADIUS_MAX = 26.0
 MIN_AXIS = 5.0
 AXIS_STEP = 2.0
 ROTATE_STEP = 5.0
 MAX_INTEGER_SCALE = 3
+MIN_ZOOM = 1.0
+MAX_ZOOM = 8.0
+ZOOM_STEP = 1.2
+LABEL_MODES = ("clean", "numbers", "all")
 
 # High-contrast CAD overlay palette (legible on both dark anodized metal & bright glare)
 CANVAS_BG = QColor("#14161A")
 HALO_DARK = QColor(10, 14, 20, 225)
 ROI_IDLE_STROKE = QColor("#38BDF8")       # Crisp cyan-steel on dark metal
+ROI_HOVER_STROKE = QColor("#67E8F9")      # Bright cyan hover emphasis
 ROI_SEL_STROKE = QColor("#E85DB2")        # Bright Godrej magenta-purple selected
 ROI_SEL_FILL = QColor(232, 93, 178, 42)   # Translucent interior highlight
 ROI_GHOST_STROKE = QColor("#F472B6")      # Dashed placement preview
 PILL_IDLE_BG = QColor(17, 24, 39, 220)
 PILL_IDLE_TEXT = QColor("#F8FAFC")
+PILL_HOVER_BG = QColor(15, 23, 42, 235)   # Slate-cyan hover pill
+PILL_HOVER_BORDER = QColor("#67E8F9")
+PILL_HOVER_TEXT = QColor("#ECFEFF")
 PILL_SEL_BG = QColor(129, 0, 85, 240)     # Solid Godrej Purple pill
 PILL_SEL_BORDER = QColor("#F4A6D6")
 PILL_SEL_TEXT = QColor("#FFFFFF")
+HUD_BG = QColor(15, 23, 42, 236)
+HUD_BORDER = QColor("#E85DB2")
+HUD_TEXT = QColor("#F8FAFC")
+LEADER_LINE_COLOR = QColor(148, 163, 184, 195)
+LEADER_SEL_COLOR = QColor(244, 166, 214, 225)
+LEADER_HOVER_COLOR = QColor(103, 232, 249, 215)
 
 
 def grab_setup_snapshot(usb_index: int, config_dir: str, process_events=None):
@@ -174,7 +193,13 @@ def _load_circles(path: str) -> Tuple[List[Dict[str, Any]], Optional[int], Optio
     return ellipses, (int(calib_w) if calib_w else None), (int(calib_h) if calib_h else None)
 
 
-def _save_circles(path: str, ellipses: List[Dict[str, Any]], width: int, height: int) -> None:
+def _save_circles(
+    path: str,
+    ellipses: List[Dict[str, Any]],
+    width: int,
+    height: int,
+    ref_image: Optional[str] = None,
+) -> None:
     circles = []
     for e in ellipses:
         radius = int(round((float(e["w"]) + float(e["h"])) / 2.0))
@@ -186,13 +211,150 @@ def _save_circles(path: str, ellipses: List[Dict[str, Any]], width: int, height:
             "angle": int(round(e["angle"])),
         })
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    payload: Dict[str, Any] = {
+        "calib_width": int(width),
+        "calib_height": int(height),
+        "circles": circles,
+    }
+    if ref_image:
+        payload["ref_image"] = str(ref_image)
     with open(path, "w", encoding="utf-8") as f:
-        json.dump(
-            {"calib_width": int(width), "calib_height": int(height), "circles": circles},
-            f,
-            indent=2,
-        )
+        json.dump(payload, f, indent=2)
         f.write("\n")
+
+
+def _median_placement_radius(ellipses: List[Dict[str, Any]]) -> float:
+    """Smart default placement radius: median of existing ROI radii clamped to [14, 26], fallback 20."""
+    radii: List[float] = []
+    for e in ellipses:
+        try:
+            r = (float(e["w"]) + float(e["h"])) / 2.0
+            if r > 0:
+                radii.append(r)
+        except (KeyError, TypeError, ValueError):
+            continue
+    if not radii:
+        return DEFAULT_PLACE_RADIUS
+    radii.sort()
+    n = len(radii)
+    med = radii[n // 2] if (n % 2 == 1) else 0.5 * (radii[n // 2 - 1] + radii[n // 2])
+    return max(PLACE_RADIUS_MIN, min(PLACE_RADIUS_MAX, float(med)))
+
+
+def _clamp_pill_to_bounds(x: int, y: int, w: int, h: int, bounds: QRect) -> Tuple[QRect, bool]:
+    min_x = bounds.left() + 2
+    max_x = max(min_x, bounds.right() - w - 2)
+    min_y = bounds.top() + 2
+    max_y = max(min_y, bounds.bottom() - h - 2)
+    cx = max(min_x, min(x, max_x))
+    cy = max(min_y, min(y, max_y))
+    clamped = (cx != x) or (cy != y)
+    return QRect(cx, cy, w, h), clamped
+
+
+def _place_non_overlapping_pill(
+    center: QPoint,
+    rx: float,
+    ry: float,
+    pill_w: int,
+    pill_h: int,
+    bounds: QRect,
+    placed_rects: List[QRect],
+    roi_center_rects: List[QRect],
+    self_idx: int = -1,
+) -> Tuple[Optional[QRect], bool]:
+    """Greedy collision-avoidance placer testing 8 radial slots + outer rings.
+
+    Returns ``(pill_rect, displaced)`` where ``pill_rect`` is guaranteed not to
+    overlap any rect in ``placed_rects``. ``displaced`` is True whenever the pill
+    was moved off its default above-ROI slot so the caller can draw a leader line.
+    """
+    if bounds.width() < pill_w + 4 or bounds.height() < pill_h + 4:
+        return None, False
+
+    cx, cy = center.x(), center.y()
+    irx = int(round(rx))
+    iry = int(round(ry))
+    drx = int(round(rx * 0.72))
+    dry = int(round(ry * 0.72))
+    gap = 6
+
+    # Candidate list: (raw_x, raw_y, slot_idx, ring_idx)
+    candidates: List[Tuple[int, int, int, int]] = [
+        (cx - pill_w // 2, cy - iry - gap - pill_h, 0, 0),            # 0: above
+        (cx - pill_w // 2, cy + iry + gap, 1, 0),                     # 1: below
+        (cx + irx + gap, cy - pill_h // 2, 2, 0),                     # 2: right
+        (cx - irx - gap - pill_w, cy - pill_h // 2, 3, 0),            # 3: left
+        (cx + drx + gap, cy - dry - gap - pill_h, 4, 0),              # 4: top-right
+        (cx - drx - gap - pill_w, cy - dry - gap - pill_h, 5, 0),     # 5: top-left
+        (cx + drx + gap, cy + dry + gap, 6, 0),                       # 6: bottom-right
+        (cx - drx - gap - pill_w, cy + dry + gap, 7, 0),              # 7: bottom-left
+    ]
+
+    ring_angles_deg = (
+        -90.0, 90.0, 0.0, 180.0,
+        -45.0, -135.0, 45.0, 135.0,
+        -22.5, -157.5, 22.5, 157.5,
+        -67.5, -112.5, 67.5, 112.5,
+    )
+    outer_offsets = (22, 44, 68, 96, 128, 164, 204, 248)
+    for r_idx, extra in enumerate(outer_offsets, start=1):
+        rad_x = rx + extra + pill_w * 0.5 + gap
+        rad_y = ry + extra + pill_h * 0.5 + gap
+        for s_idx, deg in enumerate(ring_angles_deg):
+            ang = math.radians(deg)
+            px = int(round(cx + math.cos(ang) * rad_x - pill_w * 0.5))
+            py = int(round(cy + math.sin(ang) * rad_y - pill_h * 0.5))
+            candidates.append((px, py, s_idx, r_idx))
+
+    def hits_placed(cand: QRect) -> bool:
+        padded = cand.adjusted(-2, -2, 2, 2)
+        return any(padded.intersects(r) for r in placed_rects)
+
+    def hits_other_roi(cand: QRect) -> bool:
+        for idx, r in enumerate(roi_center_rects):
+            if idx == self_idx:
+                continue
+            if cand.intersects(r):
+                return True
+        return False
+
+    first_pill_free: Optional[Tuple[QRect, bool]] = None
+    seen_coords = set()
+
+    for raw_x, raw_y, slot_idx, ring_idx in candidates:
+        rect, clamped = _clamp_pill_to_bounds(raw_x, raw_y, pill_w, pill_h, bounds)
+        key = (rect.x(), rect.y())
+        if key in seen_coords:
+            continue
+        seen_coords.add(key)
+        if hits_placed(rect):
+            continue
+        displaced = (ring_idx > 0) or (slot_idx != 0) or clamped
+        if not hits_other_roi(rect):
+            return rect, displaced
+        if first_pill_free is None:
+            first_pill_free = (rect, displaced)
+
+    if first_pill_free is not None:
+        return first_pill_free
+
+    # Final fallback: coarse grid search around bounds sorted by distance to center
+    step_x = max(16, pill_w // 2)
+    step_y = max(12, pill_h + 2)
+    grid_pts: List[Tuple[float, int, int]] = []
+    for gy in range(bounds.top() + 2, bounds.bottom() - pill_h - 1, step_y):
+        for gx in range(bounds.left() + 2, bounds.right() - pill_w - 1, step_x):
+            dx = (gx + pill_w * 0.5) - cx
+            dy = (gy + pill_h * 0.5) - cy
+            grid_pts.append((dx * dx + dy * dy, gx, gy))
+    grid_pts.sort(key=lambda t: t[0])
+    for _, gx, gy in grid_pts:
+        rect = QRect(gx, gy, pill_w, pill_h)
+        if not hits_placed(rect):
+            return rect, True
+
+    return None, False
 
 
 def _inside_ellipse(e: Dict[str, Any], x: float, y: float, pad: float = 1.2) -> bool:
@@ -207,13 +369,15 @@ def _inside_ellipse(e: Dict[str, Any], x: float, y: float, pad: float = 1.2) -> 
 
 
 class RoiCanvas(QWidget):
-    """Freeze canvas: bounded drag/move, live placement ghost, dual-stroke high-contrast ROIs & label pills."""
+    """Freeze canvas: cursor-centric zoom/pan, 3-mode labels, placement lightbox, raw metal peek."""
 
     edited = pyqtSignal()
     holes_changed = pyqtSignal()
     recapture_requested = pyqtSignal()
     add_at_cursor = pyqtSignal(float, float)
     copy_requested = pyqtSignal()
+    label_mode_changed = pyqtSignal(str)
+    view_changed = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -225,18 +389,53 @@ class RoiCanvas(QWidget):
         self._img_h = 1
         self.ellipses: List[Dict[str, Any]] = []
         self.selected = -1
+        self.hovered: int = -1
+        self.label_mode: str = "clean"
+        self.hole_numbers: Dict[str, int] = {}
         self._drag = None
         self._grab = (0.0, 0.0)
         self.place_name: Optional[str] = None
         self.busy = False
         self.cursor_xy: Tuple[float, float] = (0.0, 0.0)
         self._cursor_in_image = False
+        self._zoom: float = MIN_ZOOM
+        self._pan: Tuple[float, float] = (0.0, 0.0)
+        self._panning: bool = False
+        self._pan_start: QPoint = QPoint()
+        self._pan_origin: Tuple[float, float] = (0.0, 0.0)
+        self._peek_raw: bool = False
+        self._last_placed_pills: List[QRect] = []
 
     def set_frame(self, frame: np.ndarray) -> None:
+        old_size = (self._img_w, self._img_h)
         self._img_h, self._img_w = frame.shape[:2]
         self._image = _bgr_to_qimage(frame)
         self.cursor_xy = (self._img_w / 2.0, self._img_h / 2.0)
+        if (self._img_w, self._img_h) != old_size:
+            self._pan = self._clamp_pan(self._pan[0], self._pan[1])
         self.update()
+
+    def set_label_mode(self, mode: str) -> None:
+        m = str(mode or "clean").strip().lower()
+        if m not in LABEL_MODES:
+            m = "clean"
+        if m == self.label_mode:
+            return
+        self.label_mode = m
+        self.label_mode_changed.emit(m)
+        self.update()
+
+    def cycle_label_mode(self) -> str:
+        try:
+            idx = LABEL_MODES.index(self.label_mode)
+        except ValueError:
+            idx = 0
+        nxt = LABEL_MODES[(idx + 1) % len(LABEL_MODES)]
+        self.set_label_mode(nxt)
+        return nxt
+
+    def default_placement_radius(self) -> float:
+        return _median_placement_radius(self.ellipses)
 
     def _fit_scale(self) -> float:
         wr = max(self.width(), 1)
@@ -245,24 +444,64 @@ class RoiCanvas(QWidget):
         sy = hr / float(max(self._img_h, 1))
         return min(sx, sy)
 
-    def _dest_rect(self) -> QRect:
-        if self._image is None:
-            return QRect()
-        scale = self._fit_scale()
-        dw = max(1, int(round(self._img_w * scale)))
-        dh = max(1, int(round(self._img_h * scale)))
-        return QRect((self.width() - dw) // 2, (self.height() - dh) // 2, dw, dh)
+    def _effective_scale(self) -> float:
+        return self._fit_scale() * float(self._zoom)
 
-    def _to_image(self, pos: QPoint) -> Optional[Tuple[float, float]]:
-        rect = self._dest_rect()
-        scale = self._fit_scale()
-        if rect.width() <= 0 or rect.height() <= 0 or scale <= 0:
+    def _clamp_pan(self, pan_x: float, pan_y: float) -> Tuple[float, float]:
+        if self._zoom <= MIN_ZOOM + 1e-9 or self._image is None:
+            return 0.0, 0.0
+        scale = self._effective_scale()
+        dw = self._img_w * scale
+        dh = self._img_h * scale
+        max_px = max(0.0, (dw - float(self.width())) / 2.0)
+        max_py = max(0.0, (dh - float(self.height())) / 2.0)
+        cx = max(-max_px, min(max_px, float(pan_x)))
+        cy = max(-max_py, min(max_py, float(pan_y)))
+        return cx, cy
+
+    def _dest_rect_f(self) -> QRectF:
+        if self._image is None:
+            return QRectF()
+        scale = self._effective_scale()
+        dw = max(1.0, float(self._img_w) * scale)
+        dh = max(1.0, float(self._img_h) * scale)
+        if self._zoom <= MIN_ZOOM + 1e-9:
+            dw_i = max(1, int(round(dw)))
+            dh_i = max(1, int(round(dh)))
+            return QRectF(
+                float((self.width() - dw_i) // 2),
+                float((self.height() - dh_i) // 2),
+                float(dw_i),
+                float(dh_i),
+            )
+        base_x = (float(self.width()) - dw) / 2.0
+        base_y = (float(self.height()) - dh) / 2.0
+        px, py = self._clamp_pan(self._pan[0], self._pan[1])
+        return QRectF(base_x + px, base_y + py, dw, dh)
+
+    def _dest_rect(self) -> QRect:
+        rf = self._dest_rect_f()
+        if not rf.isValid():
+            return QRect()
+        return QRect(
+            int(round(rf.x())),
+            int(round(rf.y())),
+            max(1, int(round(rf.width()))),
+            max(1, int(round(rf.height()))),
+        )
+
+    def _to_image(self, pos: QPoint | QPointF) -> Optional[Tuple[float, float]]:
+        rf = self._dest_rect_f()
+        scale = self._effective_scale()
+        if rf.width() <= 0 or rf.height() <= 0 or scale <= 0:
             return None
-        if not rect.contains(pos):
+        px = float(pos.x())
+        py = float(pos.y())
+        if not rf.contains(QPointF(px, py)):
             return None
-        x = (pos.x() - rect.x()) / float(scale)
-        y = (pos.y() - rect.y()) / float(scale)
-        if x < 0 or y < 0 or x >= self._img_w or y >= self._img_h:
+        x = (px - rf.x()) / float(scale)
+        y = (py - rf.y()) / float(scale)
+        if x < 0.0 or y < 0.0 or x >= self._img_w or y >= self._img_h:
             return None
         return x, y
 
@@ -271,94 +510,421 @@ class RoiCanvas(QWidget):
         cy = max(0.0, min(float(max(self._img_h - 1, 0)), float(y)))
         return cx, cy
 
+    def reset_view(self) -> None:
+        self._zoom = MIN_ZOOM
+        self._pan = (0.0, 0.0)
+        self._panning = False
+        self.view_changed.emit()
+        self.update()
+
+    def zoom_by(self, factor: float, anchor_pos: Optional[QPoint | QPointF] = None) -> None:
+        if self._image is None or factor <= 0:
+            return
+        old_rf = self._dest_rect_f()
+        old_scale = self._effective_scale()
+        if old_scale <= 0:
+            return
+        if anchor_pos is None:
+            ax = float(self.width()) / 2.0
+            ay = float(self.height()) / 2.0
+        else:
+            ax = float(anchor_pos.x())
+            ay = float(anchor_pos.y())
+
+        img_x = (ax - old_rf.x()) / old_scale
+        img_y = (ay - old_rf.y()) / old_scale
+
+        new_zoom = max(MIN_ZOOM, min(MAX_ZOOM, float(self._zoom) * float(factor)))
+        if new_zoom <= MIN_ZOOM + 1e-9:
+            self._zoom = MIN_ZOOM
+            self._pan = (0.0, 0.0)
+        else:
+            self._zoom = new_zoom
+            new_scale = self._effective_scale()
+            new_dw = float(self._img_w) * new_scale
+            new_dh = float(self._img_h) * new_scale
+            new_base_x = (float(self.width()) - new_dw) / 2.0
+            new_base_y = (float(self.height()) - new_dh) / 2.0
+            new_rx = ax - img_x * new_scale
+            new_ry = ay - img_y * new_scale
+            self._pan = self._clamp_pan(new_rx - new_base_x, new_ry - new_base_y)
+        self.view_changed.emit()
+        self.update()
+
+    def focus_ellipse(self, idx: int, zoom: float = 2.5) -> None:
+        if self._image is None or not (0 <= idx < len(self.ellipses)):
+            return
+        e = self.ellipses[idx]
+        self._zoom = max(MIN_ZOOM, min(MAX_ZOOM, float(zoom)))
+        if self._zoom <= MIN_ZOOM + 1e-9:
+            self._zoom = MIN_ZOOM
+            self._pan = (0.0, 0.0)
+        else:
+            scale = self._effective_scale()
+            rx = float(self.width()) / 2.0 - float(e["cx"]) * scale
+            ry = float(self.height()) / 2.0 - float(e["cy"]) * scale
+            base_x = (float(self.width()) - float(self._img_w) * scale) / 2.0
+            base_y = (float(self.height()) - float(self._img_h) * scale) / 2.0
+            self._pan = self._clamp_pan(rx - base_x, ry - base_y)
+        self.view_changed.emit()
+        self.update()
+
+    def _hit_test(self, x: float, y: float) -> int:
+        """Smallest-area hit test among all ellipses containing (x, y); tie-break by center distance."""
+        best_idx = -1
+        best_key: Optional[Tuple[float, float, int]] = None
+        for i, e in enumerate(self.ellipses):
+            if not _inside_ellipse(e, x, y, pad=1.2):
+                continue
+            area = max(1.0, float(e["w"])) * max(1.0, float(e["h"]))
+            dx = x - float(e["cx"])
+            dy = y - float(e["cy"])
+            dist2 = dx * dx + dy * dy
+            key = (area, dist2, i)
+            if best_key is None or key < best_key:
+                best_key = key
+                best_idx = i
+        return best_idx
+
+    def _badge_number_for(self, idx: int, e: Dict[str, Any]) -> int:
+        if self.hole_numbers:
+            name = str(e.get("name") or "")
+            if name in self.hole_numbers:
+                return int(self.hole_numbers[name])
+            upper = name.strip().upper()
+            if upper in self.hole_numbers:
+                return int(self.hole_numbers[upper])
+        return idx + 1
+
     def selected_ellipse(self) -> Optional[Dict[str, Any]]:
         if 0 <= self.selected < len(self.ellipses):
             return self.ellipses[self.selected]
         return None
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._pan = self._clamp_pan(self._pan[0], self._pan[1])
+
+    def leaveEvent(self, event) -> None:
+        super().leaveEvent(event)
+        changed = False
+        if self.hovered != -1:
+            self.hovered = -1
+            changed = True
+        if self._cursor_in_image:
+            self._cursor_in_image = False
+            changed = True
+        if changed:
+            self.update()
+
+    def focusOutEvent(self, event) -> None:
+        super().focusOutEvent(event)
+        if self._peek_raw:
+            self._peek_raw = False
+            self.update()
 
     def paintEvent(self, event) -> None:  # noqa: ARG002
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         try:
             p.fillRect(self.rect(), CANVAS_BG)
+            rf = self._dest_rect_f()
             rect = self._dest_rect()
-            if self._image is not None and rect.isValid():
-                p.drawImage(rect, self._image)
+            if self._image is not None and rf.isValid():
+                p.drawImage(rf, self._image)
             if self._image is None:
                 p.setPen(QColor("#9DA3AE"))
                 p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Waiting for camera snapshot…")
                 return
-            scale = float(self._fit_scale())
+
+            self._last_placed_pills = []
+
+            # Raw metal peek: zero overlays + small top-center HUD pill
+            if self._peek_raw:
+                self._paint_hud_pill(p, "Raw preview (release H)")
+                return
+
+            scale = float(self._effective_scale())
+            visible_bounds = rect.intersected(self.rect())
+            if not visible_bounds.isValid():
+                visible_bounds = self.rect()
 
             def map_pt(x, y) -> QPoint:
                 return QPoint(
-                    rect.x() + int(round(float(x) * scale)),
-                    rect.y() + int(round(float(y) * scale)),
+                    int(round(rf.x() + float(x) * scale)),
+                    int(round(rf.y() + float(y) * scale)),
                 )
 
-            # Paint unselected ellipses first, then selected on top so selected pill/stroke is never occluded
+            placing = bool(self.place_name)
+
+            # Pass 1: draw all ellipses (unselected -> hovered -> selected)
             for i, e in enumerate(self.ellipses):
-                if i == self.selected:
+                if i == self.selected or i == self.hovered:
                     continue
                 try:
-                    self._paint_ellipse(p, e, False, scale, map_pt, rect)
+                    self._paint_ellipse(p, e, False, False, placing, scale, map_pt)
                 except Exception:
                     continue
+            if 0 <= self.hovered < len(self.ellipses) and self.hovered != self.selected:
+                try:
+                    self._paint_ellipse(p, self.ellipses[self.hovered], False, True, placing, scale, map_pt)
+                except Exception:
+                    pass
             if 0 <= self.selected < len(self.ellipses):
                 try:
-                    self._paint_ellipse(p, self.ellipses[self.selected], True, scale, map_pt, rect)
+                    self._paint_ellipse(p, self.ellipses[self.selected], True, False, placing, scale, map_pt)
                 except Exception:
                     pass
 
-            # Live ghost placement preview when placing a new hole
-            if self.place_name and self._cursor_in_image:
-                gx, gy = self.cursor_xy
-                ghost = {"name": self.place_name, "cx": gx, "cy": gy, "w": DEFAULT_AXIS, "h": DEFAULT_AXIS, "angle": 0.0}
-                self._paint_ghost(p, ghost, scale, map_pt, rect)
+            # Placement Focus Mode ("Lightbox"): suppress all pills/badges, draw crisp reticle + fixed HUD pill
+            if placing:
+                if self._cursor_in_image:
+                    gx, gy = self.cursor_xy
+                    r = self.default_placement_radius()
+                    ghost = {"name": self.place_name, "cx": gx, "cy": gy, "w": r, "h": r, "angle": 0.0}
+                    self._paint_ghost(p, ghost, scale, map_pt)
+                self._paint_hud_pill(
+                    p,
+                    f"Placing: {self.place_name}  ·  Click hole center  ·  Wheel: zoom  ·  Esc: cancel",
+                )
+                return
+
+            # Pass 2: label rendering according to label_mode ("clean" | "numbers" | "all")
+            if self.label_mode == "clean":
+                if 0 <= self.hovered < len(self.ellipses) and self.hovered != self.selected:
+                    self._paint_single_pill(p, self.ellipses[self.hovered], "hover", scale, map_pt, visible_bounds)
+                if 0 <= self.selected < len(self.ellipses):
+                    self._paint_single_pill(p, self.ellipses[self.selected], "selected", scale, map_pt, visible_bounds)
+            elif self.label_mode == "numbers":
+                for i, e in enumerate(self.ellipses):
+                    if i == self.selected or i == self.hovered:
+                        continue
+                    center = map_pt(float(e["cx"]), float(e["cy"]))
+                    if not visible_bounds.adjusted(-24, -24, 24, 24).contains(center):
+                        continue
+                    rx = max(3.0, float(e["w"]) * scale)
+                    ry = max(3.0, float(e["h"]) * scale)
+                    self._paint_number_badge(p, self._badge_number_for(i, e), center, rx, ry, visible_bounds)
+                if 0 <= self.hovered < len(self.ellipses) and self.hovered != self.selected:
+                    self._paint_single_pill(p, self.ellipses[self.hovered], "hover", scale, map_pt, visible_bounds)
+                if 0 <= self.selected < len(self.ellipses):
+                    self._paint_single_pill(p, self.ellipses[self.selected], "selected", scale, map_pt, visible_bounds)
+            else:
+                # "all" mode: 2-pass collision-free pill layout (Selected > Hovered > rest)
+                order: List[int] = []
+                if 0 <= self.selected < len(self.ellipses):
+                    order.append(self.selected)
+                if 0 <= self.hovered < len(self.ellipses) and self.hovered != self.selected:
+                    order.append(self.hovered)
+                for i in range(len(self.ellipses)):
+                    if i != self.selected and i != self.hovered:
+                        order.append(i)
+
+                centers: List[QPoint] = []
+                radii: List[Tuple[float, float]] = []
+                roi_center_rects: List[QRect] = []
+                for e in self.ellipses:
+                    c = map_pt(float(e["cx"]), float(e["cy"]))
+                    rx = max(3.0, float(e["w"]) * scale)
+                    ry = max(3.0, float(e["h"]) * scale)
+                    centers.append(c)
+                    radii.append((rx, ry))
+                    pad_r = max(6, int(round(min(rx, ry, 18.0))))
+                    roi_center_rects.append(QRect(c.x() - pad_r, c.y() - pad_r, pad_r * 2, pad_r * 2))
+
+                placed_rects: List[QRect] = []
+                draw_queue: List[Tuple[int, QRect, bool, str]] = []
+
+                for i in order:
+                    e = self.ellipses[i]
+                    text = str(e.get("name") or "")
+                    if not text:
+                        continue
+                    c = centers[i]
+                    rx, ry = radii[i]
+                    if not visible_bounds.adjusted(-int(rx) - 4, -int(ry) - 4, int(rx) + 4, int(ry) + 4).contains(c):
+                        continue
+                    style = "selected" if i == self.selected else ("hover" if i == self.hovered else "idle")
+                    pill_w, pill_h = self._measure_pill(text, style == "selected")
+                    pill_rect, displaced = _place_non_overlapping_pill(
+                        c, rx, ry, pill_w, pill_h, visible_bounds, placed_rects, roi_center_rects, self_idx=i
+                    )
+                    if pill_rect is None:
+                        continue
+                    placed_rects.append(pill_rect)
+                    draw_queue.append((i, pill_rect, displaced, style))
+
+                self._last_placed_pills = list(placed_rects)
+
+                # Draw in reverse priority order so selected/hovered render cleanly on top
+                for i, pill_rect, displaced, style in reversed(draw_queue):
+                    e = self.ellipses[i]
+                    c = centers[i]
+                    rx, ry = radii[i]
+                    ang = float(e.get("angle", 0) or 0)
+                    if displaced:
+                        l_col = (
+                            LEADER_SEL_COLOR if style == "selected"
+                            else (LEADER_HOVER_COLOR if style == "hover" else LEADER_LINE_COLOR)
+                        )
+                        self._paint_leader_line(p, c, rx, ry, ang, pill_rect, l_col)
+                    self._paint_pill_rect(p, pill_rect, str(e.get("name") or ""), style)
         except Exception:
             return
         finally:
             p.end()
 
-    def _paint_label_pill(
-        self,
-        p: QPainter,
-        text: str,
-        center: QPoint,
-        lift_px: float,
-        selected: bool,
-        bounds: QRect,
-    ) -> None:
-        if not text:
-            return
-        font = QFont("Segoe UI", 9, QFont.Weight.Bold if selected else QFont.Weight.DemiBold)
-        p.setFont(font)
+    def _pill_font(self, selected: bool) -> QFont:
+        return QFont("Segoe UI", 9, QFont.Weight.Bold if selected else QFont.Weight.DemiBold)
+
+    def _measure_pill(self, text: str, selected: bool) -> Tuple[int, int]:
+        font = self._pill_font(selected)
         fm = QFontMetrics(font)
         tw = fm.horizontalAdvance(text)
         th = fm.height()
-        pad_x, pad_y = 6, 2
-        pill_w = tw + pad_x * 2
-        pill_h = th + pad_y * 2
+        return tw + 12, th + 4
 
-        px = center.x() - pill_w // 2
-        py = center.y() - int(round(lift_px)) - pill_h - 6
-        if py < bounds.top() + 2:
-            py = center.y() + int(round(lift_px)) + 6
-        px = max(bounds.left() + 2, min(px, bounds.right() - pill_w - 2))
-        py = max(bounds.top() + 2, min(py, bounds.bottom() - pill_h - 2))
-
-        pill_rect = QRect(px, py, pill_w, pill_h)
-        bg = PILL_SEL_BG if selected else PILL_IDLE_BG
-        border = PILL_SEL_BORDER if selected else ROI_IDLE_STROKE
-        fg = PILL_SEL_TEXT if selected else PILL_IDLE_TEXT
-
+    def _paint_pill_rect(self, p: QPainter, pill_rect: QRect, text: str, style: str) -> None:
+        if not text:
+            return
+        selected = style == "selected"
+        hovered = style == "hover"
+        font = self._pill_font(selected)
+        p.setFont(font)
+        if selected:
+            bg, border, fg = PILL_SEL_BG, PILL_SEL_BORDER, PILL_SEL_TEXT
+        elif hovered:
+            bg, border, fg = PILL_HOVER_BG, PILL_HOVER_BORDER, PILL_HOVER_TEXT
+        else:
+            bg, border, fg = PILL_IDLE_BG, ROI_IDLE_STROKE, PILL_IDLE_TEXT
         p.setBrush(QBrush(bg))
-        p.setPen(QPen(border, 1.2 if selected else 1.0))
+        p.setPen(QPen(border, 1.2 if (selected or hovered) else 1.0))
         p.drawRoundedRect(pill_rect, 3, 3)
         p.setPen(QPen(fg))
         p.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, text)
 
-    def _paint_ellipse(self, p: QPainter, e: Dict[str, Any], selected: bool, scale: float, map_pt, bounds: QRect) -> None:
+    def _paint_single_pill(
+        self,
+        p: QPainter,
+        e: Dict[str, Any],
+        style: str,
+        scale: float,
+        map_pt,
+        bounds: QRect,
+    ) -> None:
+        text = str(e.get("name") or "")
+        if not text:
+            return
+        center = map_pt(float(e["cx"]), float(e["cy"]))
+        lift_px = max(float(e["w"]), float(e["h"])) * scale
+        pill_w, pill_h = self._measure_pill(text, style == "selected")
+        px = center.x() - pill_w // 2
+        py = center.y() - int(round(lift_px)) - pill_h - 6
+        if py < bounds.top() + 2:
+            py = center.y() + int(round(lift_px)) + 6
+        pill_rect, _ = _clamp_pill_to_bounds(px, py, pill_w, pill_h, bounds)
+        self._paint_pill_rect(p, pill_rect, text, style)
+
+    def _paint_leader_line(
+        self,
+        p: QPainter,
+        center: QPoint,
+        rx: float,
+        ry: float,
+        angle_deg: float,
+        pill_rect: QRect,
+        color: QColor,
+    ) -> None:
+        ax = max(pill_rect.left(), min(center.x(), pill_rect.right()))
+        ay = max(pill_rect.top(), min(center.y(), pill_rect.bottom()))
+        vx = float(ax - center.x())
+        vy = float(ay - center.y())
+        dist = math.hypot(vx, vy)
+        if dist < 2.0:
+            return
+        rad = math.radians(-angle_deg)
+        ca, sa = math.cos(rad), math.sin(rad)
+        lx = vx * ca - vy * sa
+        ly = vx * sa + vy * ca
+        norm = math.hypot(lx / max(rx, 1.0), ly / max(ry, 1.0))
+        if norm <= 1e-6:
+            return
+        t = 1.0 / norm
+        if t >= 0.98:
+            # Pill anchor is already inside/touching the ellipse rim
+            return
+        rlx, rly = lx * t, ly * t
+        # Rotate back by +angle_deg
+        r_ca, r_sa = math.cos(-rad), math.sin(-rad)
+        rim_x = center.x() + rlx * r_ca - rly * r_sa
+        rim_y = center.y() + rlx * r_sa + rly * r_ca
+        p.save()
+        try:
+            p.setPen(QPen(color, 1.0))
+            p.drawLine(QPointF(rim_x, rim_y), QPointF(float(ax), float(ay)))
+        finally:
+            p.restore()
+
+    def _paint_number_badge(
+        self,
+        p: QPainter,
+        number: int,
+        center: QPoint,
+        rx: float,
+        ry: float,
+        bounds: QRect,
+    ) -> None:
+        text = str(number)
+        font = QFont("Segoe UI", 8, QFont.Weight.DemiBold)
+        p.setFont(font)
+        fm = QFontMetrics(font)
+        tw = fm.horizontalAdvance(text)
+        badge_w = max(18, tw + 6)
+        badge_h = 15
+        px = center.x() - badge_w // 2
+        py = center.y() - int(round(ry)) - badge_h - 3
+        if py < bounds.top() + 2:
+            py = center.y() + int(round(ry)) + 3
+        badge_rect, _ = _clamp_pill_to_bounds(px, py, badge_w, badge_h, bounds)
+        p.setBrush(QBrush(PILL_IDLE_BG))
+        p.setPen(QPen(ROI_IDLE_STROKE, 0.9))
+        p.drawRoundedRect(badge_rect, 3, 3)
+        p.setPen(QPen(PILL_IDLE_TEXT))
+        p.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, text)
+
+    def _paint_hud_pill(self, p: QPainter, text: str) -> None:
+        if not text:
+            return
+        font = QFont("Segoe UI", 9, QFont.Weight.DemiBold)
+        p.setFont(font)
+        fm = QFontMetrics(font)
+        tw = fm.horizontalAdvance(text)
+        th = fm.height()
+        pill_w = min(self.width() - 16, tw + 22)
+        pill_h = th + 10
+        px = (self.width() - pill_w) // 2
+        py = 12
+        pill_rect = QRect(px, py, pill_w, pill_h)
+        p.save()
+        try:
+            p.setBrush(QBrush(HUD_BG))
+            p.setPen(QPen(HUD_BORDER, 1.2))
+            p.drawRoundedRect(pill_rect, 5, 5)
+            p.setPen(QPen(HUD_TEXT))
+            p.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, text)
+        finally:
+            p.restore()
+
+    def _paint_ellipse(
+        self,
+        p: QPainter,
+        e: Dict[str, Any],
+        selected: bool,
+        hovered: bool,
+        dimmed: bool,
+        scale: float,
+        map_pt,
+    ) -> None:
         center = map_pt(float(e["cx"]), float(e["cy"]))
         rx = max(3, int(round(float(e["w"]) * scale)))
         ry = max(3, int(round(float(e["h"]) * scale)))
@@ -366,62 +932,111 @@ class RoiCanvas(QWidget):
 
         p.save()
         try:
+            if dimmed:
+                p.setOpacity(0.30)
             p.translate(center)
             p.rotate(ang)
 
-            # Dark outer contrast halo for legibility over specular glare
-            p.setBrush(QBrush(ROI_SEL_FILL) if selected else Qt.BrushStyle.NoBrush)
-            p.setPen(QPen(HALO_DARK, 5 if selected else 4))
-            p.drawEllipse(QPoint(0, 0), rx, ry)
+            if selected and not dimmed:
+                # Selected ROI: bold contrast halo, Godrej Purple stroke, translucent fill, handles
+                p.setBrush(QBrush(ROI_SEL_FILL))
+                p.setPen(QPen(HALO_DARK, 4.5))
+                p.drawEllipse(QPoint(0, 0), rx, ry)
 
-            # Crisp primary stroke
-            stroke = ROI_SEL_STROKE if selected else ROI_IDLE_STROKE
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.setPen(QPen(stroke, 2.6 if selected else 1.8))
-            p.drawEllipse(QPoint(0, 0), rx, ry)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(ROI_SEL_STROKE, 2.4))
+                p.drawEllipse(QPoint(0, 0), rx, ry)
 
-            # Center crosshair + cardinal handles on selected ROI
-            if selected:
+                cross = 5 if min(rx, ry) >= 10 else 3
                 p.setPen(QPen(PILL_SEL_BORDER, 1.2))
-                p.drawLine(-5, 0, 5, 0)
-                p.drawLine(0, -5, 0, 5)
+                p.drawLine(-cross, 0, cross, 0)
+                p.drawLine(0, -cross, 0, cross)
                 p.setBrush(QBrush(QColor("#FFFFFF")))
                 p.setPen(QPen(HALO_DARK, 1.0))
                 for hx, hy in ((rx, 0), (-rx, 0), (0, ry), (0, -ry)):
                     p.drawRect(hx - 2, hy - 2, 5, 5)
             else:
-                p.setBrush(QBrush(stroke))
-                p.setPen(QPen(HALO_DARK, 1.0))
-                p.drawEllipse(QPoint(0, 0), 3, 3)
+                # Unselected / hovered ROI: scale-aware thin strokes (2.4px halo + 1.5px bright)
+                stroke = ROI_HOVER_STROKE if (hovered and not dimmed) else ROI_IDLE_STROKE
+                halo_w = 2.8 if (hovered and not dimmed) else 2.4
+                stroke_w = 1.9 if (hovered and not dimmed) else 1.5
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(HALO_DARK, halo_w))
+                p.drawEllipse(QPoint(0, 0), rx, ry)
+
+                p.setPen(QPen(stroke, stroke_w))
+                p.drawEllipse(QPoint(0, 0), rx, ry)
+
+                # Omit center dot on small holes (<10px radius on screen) so metal interior stays clear
+                if min(rx, ry) >= 10:
+                    p.setBrush(QBrush(stroke))
+                    p.setPen(QPen(HALO_DARK, 0.9))
+                    p.drawEllipse(QPoint(0, 0), 2, 2)
         finally:
             p.restore()
 
-        lift = max(float(e["w"]), float(e["h"])) * scale
-        self._paint_label_pill(p, str(e.get("name") or ""), center, lift, selected, bounds)
-
-    def _paint_ghost(self, p: QPainter, e: Dict[str, Any], scale: float, map_pt, bounds: QRect) -> None:
+    def _paint_ghost(self, p: QPainter, e: Dict[str, Any], scale: float, map_pt) -> None:
+        """Crisp dashed aiming reticle + thin crosshair (no text pill glued to cursor)."""
         center = map_pt(float(e["cx"]), float(e["cy"]))
         rx = max(3, int(round(float(e["w"]) * scale)))
         ry = max(3, int(round(float(e["h"]) * scale)))
+        arm = max(10, min(rx, ry) + 6)
         p.save()
         try:
-            pen = QPen(ROI_GHOST_STROKE, 2.0, Qt.PenStyle.DashLine)
-            p.setPen(pen)
-            p.setBrush(QBrush(QColor(244, 114, 182, 28)))
+            # Subtle dark outer halo for reticle legibility on bright glare
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(HALO_DARK, 3.0))
             p.drawEllipse(center, rx, ry)
-            p.drawLine(center.x() - 7, center.y(), center.x() + 7, center.y())
-            p.drawLine(center.x(), center.y() - 7, center.x(), center.y() + 7)
+
+            pen = QPen(ROI_GHOST_STROKE, 1.6, Qt.PenStyle.DashLine)
+            p.setPen(pen)
+            p.setBrush(QBrush(QColor(244, 114, 182, 22)))
+            p.drawEllipse(center, rx, ry)
+
+            # Thin precision crosshair with open center gap so exact hole center stays unobstructed
+            gap = 3
+            p.setPen(QPen(ROI_GHOST_STROKE, 1.0))
+            p.drawLine(center.x() - arm, center.y(), center.x() - gap, center.y())
+            p.drawLine(center.x() + gap, center.y(), center.x() + arm, center.y())
+            p.drawLine(center.x(), center.y() - arm, center.x(), center.y() - gap)
+            p.drawLine(center.x(), center.y() + gap, center.x(), center.y() + arm)
         finally:
             p.restore()
-        self._paint_label_pill(p, f"Click to place: {e['name']}", center, max(rx, ry), True, bounds)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        if self.busy or self._image is None:
+            event.ignore()
+            return
+        ad = event.angleDelta().y()
+        pd = event.pixelDelta().y()
+        if ad != 0:
+            steps = float(ad) / 120.0
+        elif pd != 0:
+            steps = float(pd) / 60.0
+        else:
+            event.ignore()
+            return
+        steps = max(-10.0, min(10.0, steps))
+        factor = ZOOM_STEP ** steps
+        self.zoom_by(factor, anchor_pos=event.position())
+        event.accept()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() in (Qt.MouseButton.RightButton, Qt.MouseButton.MiddleButton):
+            self.setFocus(Qt.FocusReason.MouseFocusReason)
+            if not self.busy and self._zoom > MIN_ZOOM + 1e-9:
+                self._panning = True
+                self._pan_start = event.position().toPoint()
+                self._pan_origin = self._pan
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
         if event.button() != Qt.MouseButton.LeftButton:
             return
         self.setFocus(Qt.FocusReason.MouseFocusReason)
         if self.busy:
             return
-        img = self._to_image(event.position().toPoint())
+        img = self._to_image(event.position())
         if img is None:
             if self.place_name:
                 return
@@ -432,12 +1047,13 @@ class RoiCanvas(QWidget):
         x, y = self._clamp_xy(*img)
         self.cursor_xy = (x, y)
         if self.place_name:
+            r = self.default_placement_radius()
             self.ellipses.append({
                 "name": self.place_name,
                 "cx": x,
                 "cy": y,
-                "w": DEFAULT_AXIS,
-                "h": DEFAULT_AXIS,
+                "w": r,
+                "h": r,
                 "angle": 0.0,
             })
             self.selected = len(self.ellipses) - 1
@@ -447,21 +1063,29 @@ class RoiCanvas(QWidget):
             self.edited.emit()
             self.update()
             return
-        for i in range(len(self.ellipses) - 1, -1, -1):
-            if _inside_ellipse(self.ellipses[i], x, y):
-                self.selected = i
-                self._drag = "move"
-                self._grab = (x - self.ellipses[i]["cx"], y - self.ellipses[i]["cy"])
-                self.setCursor(Qt.CursorShape.ClosedHandCursor)
-                self.edited.emit()
-                self.update()
-                return
+        hit = self._hit_test(x, y)
+        if hit >= 0:
+            self.selected = hit
+            self._drag = "move"
+            self._grab = (x - float(self.ellipses[hit]["cx"]), y - float(self.ellipses[hit]["cy"]))
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            self.edited.emit()
+            self.update()
+            return
         self.selected = -1
         self.edited.emit()
         self.update()
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        img = self._to_image(event.position().toPoint())
+        if self._panning:
+            pt = event.position().toPoint()
+            dx = float(pt.x() - self._pan_start.x())
+            dy = float(pt.y() - self._pan_start.y())
+            self._pan = self._clamp_pan(self._pan_origin[0] + dx, self._pan_origin[1] + dy)
+            self.view_changed.emit()
+            self.update()
+            return
+        img = self._to_image(event.position())
         self._cursor_in_image = img is not None
         if img is not None:
             self.cursor_xy = img
@@ -479,18 +1103,36 @@ class RoiCanvas(QWidget):
             self.update()
             return
         if self.place_name:
+            if self.hovered != -1:
+                self.hovered = -1
             self.setCursor(Qt.CursorShape.CrossCursor)
             self.update()
             return
-        if img is not None and any(_inside_ellipse(el, img[0], img[1]) for el in self.ellipses):
+        new_hover = self._hit_test(img[0], img[1]) if img is not None else -1
+        if new_hover != self.hovered:
+            self.hovered = new_hover
+            self.update()
+        if new_hover >= 0:
             self.setCursor(Qt.CursorShape.OpenHandCursor)
         else:
             self.unsetCursor()
 
-    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: ARG002
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() in (Qt.MouseButton.RightButton, Qt.MouseButton.MiddleButton) and self._panning:
+            self._panning = False
+            if self.place_name:
+                self.setCursor(Qt.CursorShape.CrossCursor)
+            elif self.hovered >= 0:
+                self.setCursor(Qt.CursorShape.OpenHandCursor)
+            else:
+                self.unsetCursor()
+            event.accept()
+            return
         self._drag = None
         if self.place_name:
             self.setCursor(Qt.CursorShape.CrossCursor)
+        elif self.hovered >= 0:
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
         else:
             self.unsetCursor()
 
@@ -523,6 +1165,7 @@ class RoiCanvas(QWidget):
             return
         del self.ellipses[self.selected]
         self.selected = -1
+        self.hovered = -1
         self.holes_changed.emit()
         self.edited.emit()
         self.update()
@@ -533,6 +1176,21 @@ class RoiCanvas(QWidget):
             return
         key = event.key()
         mods = event.modifiers()
+        if key == Qt.Key.Key_H:
+            if not event.isAutoRepeat() and not self._peek_raw:
+                self._peek_raw = True
+                self.update()
+            event.accept()
+            return
+        if key in (Qt.Key.Key_0, Qt.Key.Key_F):
+            self.reset_view()
+            event.accept()
+            return
+        if key == Qt.Key.Key_L:
+            if not event.isAutoRepeat():
+                self.cycle_label_mode()
+            event.accept()
+            return
         if mods & Qt.KeyboardModifier.ShiftModifier:
             if key == Qt.Key.Key_Left:
                 self._nudge_pos(-1.0, 0.0)
@@ -579,6 +1237,15 @@ class RoiCanvas(QWidget):
             super().keyPressEvent(event)
             return
         event.accept()
+
+    def keyReleaseEvent(self, event: QKeyEvent) -> None:
+        if event.key() == Qt.Key.Key_H:
+            if not event.isAutoRepeat() and self._peek_raw:
+                self._peek_raw = False
+                self.update()
+            event.accept()
+            return
+        super().keyReleaseEvent(event)
 
 
 def wait_worker_event(snap_q, face: str, action: str, timeout_s: float) -> Optional[dict]:
@@ -633,6 +1300,8 @@ class RoiEditorDialog(QDialog):
         self._setup_mode = bool(setup_mode) or not self._comm
         self._busy_flag = False
         self._syncing_spins = False
+        self._syncing_list = False
+        self._last_frame: Optional[np.ndarray] = None
         self._frame_size = (1280, 800)
         self._subdir = manifold_data_subdirectory(manifold, config_dir)
         folder = manifold_folder_for_label(manifold, config_dir) or self._subdir
@@ -709,6 +1378,41 @@ class RoiEditorDialog(QDialog):
             b.setAutoDefault(False)
             b.setDefault(False)
             tools.addWidget(b)
+
+        tools.addWidget(QLabel("Labels"))
+        self.label_mode_combo = QComboBox()
+        self.label_mode_combo.setObjectName("pageCombo")
+        self.label_mode_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.label_mode_combo.setToolTip("ROI label display mode (hotkey: L)")
+        self.label_mode_combo.addItem("Clean", userData="clean")
+        self.label_mode_combo.addItem("# IDs", userData="numbers")
+        self.label_mode_combo.addItem("All", userData="all")
+        self.label_mode_combo.currentIndexChanged.connect(self._on_label_mode_combo_changed)
+        tools.addWidget(self.label_mode_combo)
+
+        self.btn_zoom_out = QPushButton("−")
+        self.btn_zoom_out.setObjectName("pageSecondary")
+        self.btn_zoom_out.setFixedWidth(30)
+        self.btn_zoom_out.setToolTip("Zoom out (Mouse wheel down)")
+        self.btn_zoom_out.clicked.connect(lambda: self.canvas.zoom_by(1.0 / ZOOM_STEP))
+
+        self.btn_zoom_fit = QPushButton("Fit")
+        self.btn_zoom_fit.setObjectName("pageSecondary")
+        self.btn_zoom_fit.setMinimumWidth(44)
+        self.btn_zoom_fit.setToolTip("Reset zoom & pan (0 or F)")
+        self.btn_zoom_fit.clicked.connect(lambda: self.canvas.reset_view())
+
+        self.btn_zoom_in = QPushButton("+")
+        self.btn_zoom_in.setObjectName("pageSecondary")
+        self.btn_zoom_in.setFixedWidth(30)
+        self.btn_zoom_in.setToolTip("Zoom in (Mouse wheel up)")
+        self.btn_zoom_in.clicked.connect(lambda: self.canvas.zoom_by(ZOOM_STEP))
+
+        for b in (self.btn_zoom_out, self.btn_zoom_fit, self.btn_zoom_in):
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            b.setAutoDefault(False)
+            b.setDefault(False)
+            tools.addWidget(b)
         root.addWidget(tool_bar)
 
         # Edge-to-Edge Split Body: Canvas Left (68%) + Inspector Right (32%)
@@ -728,6 +1432,8 @@ class RoiEditorDialog(QDialog):
         self.canvas.add_at_cursor.connect(self._on_add_at_cursor)
         self.canvas.copy_requested.connect(self._on_copy)
         self.canvas.recapture_requested.connect(self._on_recapture)
+        self.canvas.label_mode_changed.connect(self._sync_label_mode_combo)
+        self.canvas.view_changed.connect(self._update_zoom_ui)
         cwl.addWidget(self.canvas, stretch=1)
 
         info_strip = QFrame()
@@ -755,7 +1461,10 @@ class RoiEditorDialog(QDialog):
         hl_title.setObjectName("paneTitle")
         il.addWidget(hl_title)
 
-        hl_hint = QLabel("Click a placed hole to select it, or an unplaced hole to drop it on the frame.")
+        hl_hint = QLabel(
+            "Click a placed hole to select it, double-click to zoom in, "
+            "or click an unplaced hole to drop it on the frame."
+        )
         hl_hint.setObjectName("pageMeta")
         hl_hint.setWordWrap(True)
         il.addWidget(hl_hint)
@@ -763,6 +1472,7 @@ class RoiEditorDialog(QDialog):
         self.hole_list = QListWidget()
         self.hole_list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.hole_list.itemClicked.connect(self._on_hole_list_clicked)
+        self.hole_list.itemDoubleClicked.connect(self._on_hole_list_double_clicked)
         il.addWidget(self.hole_list, stretch=1)
 
         # Numeric Geometry Properties
@@ -788,8 +1498,8 @@ class RoiEditorDialog(QDialog):
         il.addLayout(geo_form)
 
         keys = QLabel(
-            "Keys (click image first): +/- width · [ ] height · "
-            "Left/Right rotate · Shift+Arrows nudge 1px · "
+            "Keys (click image first): Wheel zoom · R-drag pan · 0/F fit · L labels · Hold H raw · "
+            "+/- width · [ ] height · Left/Right rotate · Shift+Arrows nudge 1px · "
             "A add · C copy · D delete · Space recapture"
         )
         keys.setObjectName("pageMeta")
@@ -855,13 +1565,100 @@ class RoiEditorDialog(QDialog):
     def _set_busy(self, on: bool, title: str = "", detail: str = "") -> None:
         self._busy_flag = on
         self.canvas.busy = on
-        for w in (self.face_combo, self.hole_combo, self.btn_place, self.btn_copy, self.btn_delete, self.btn_recapture, self.btn_save):
+        for w in (
+            self.face_combo,
+            self.hole_combo,
+            self.btn_place,
+            self.btn_copy,
+            self.btn_delete,
+            self.btn_recapture,
+            self.label_mode_combo,
+            self.btn_zoom_out,
+            self.btn_zoom_fit,
+            self.btn_zoom_in,
+            self.btn_save,
+        ):
             w.setEnabled(not on)
         if on:
             self._overlay.show_message(title, detail)
         else:
             self._overlay.clear()
             self.canvas.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def _on_label_mode_combo_changed(self) -> None:
+        if self._busy_flag:
+            return
+        mode = str(self.label_mode_combo.currentData() or "clean")
+        self.canvas.set_label_mode(mode)
+
+    def _sync_label_mode_combo(self, mode: str) -> None:
+        idx = self.label_mode_combo.findData(str(mode))
+        if idx >= 0 and idx != self.label_mode_combo.currentIndex():
+            self.label_mode_combo.blockSignals(True)
+            self.label_mode_combo.setCurrentIndex(idx)
+            self.label_mode_combo.blockSignals(False)
+
+    def _update_zoom_ui(self) -> None:
+        z = float(self.canvas._zoom)
+        if z <= MIN_ZOOM + 1e-3:
+            self.btn_zoom_fit.setText("Fit")
+        else:
+            self.btn_zoom_fit.setText(f"{int(round(z * 100))}%")
+
+    def _default_placement_radius(self) -> float:
+        return self.canvas.default_placement_radius()
+
+    def _find_ellipse_index_for_name(self, name: str) -> int:
+        try:
+            from connectivity_rules_io import canonical_hole_key
+        except ImportError:
+            canonical_hole_key = lambda x: str(x or "").strip().upper()
+        key = canonical_hole_key(name)
+        return next(
+            (
+                i
+                for i, e in enumerate(self.canvas.ellipses)
+                if e["name"] == name or (key and canonical_hole_key(e["name"]) == key)
+            ),
+            -1,
+        )
+
+    def _sync_hole_list_selection(self) -> None:
+        if self._syncing_list:
+            return
+        self._syncing_list = True
+        try:
+            e = self.canvas.selected_ellipse()
+            if e is None:
+                self.hole_list.clearSelection()
+                self.hole_list.setCurrentRow(-1)
+                return
+            try:
+                from connectivity_rules_io import canonical_hole_key
+            except ImportError:
+                canonical_hole_key = lambda x: str(x or "").strip().upper()
+            sel_name = str(e.get("name") or "")
+            sel_key = canonical_hole_key(sel_name)
+            matched_row = -1
+            for row in range(self.hole_list.count()):
+                it = self.hole_list.item(row)
+                if it is None:
+                    continue
+                item_name = str(it.data(Qt.ItemDataRole.UserRole) or "")
+                if item_name == sel_name or (sel_key and canonical_hole_key(item_name) == sel_key):
+                    matched_row = row
+                    break
+            if matched_row >= 0:
+                if self.hole_list.currentRow() != matched_row:
+                    self.hole_list.setCurrentRow(matched_row)
+                it = self.hole_list.item(matched_row)
+                if it is not None:
+                    self.hole_list.scrollToItem(it)
+            else:
+                self.hole_list.clearSelection()
+                self.hole_list.setCurrentRow(-1)
+        finally:
+            self._syncing_list = False
 
     def _refresh_hole_combo(self, face: str) -> None:
         try:
@@ -874,19 +1671,38 @@ class RoiEditorDialog(QDialog):
         self.hole_combo.clear()
         self.hole_list.clear()
         names = hole_ids_for_face(self._rules, face)
+        hole_numbers: Dict[str, int] = {}
         if not names:
             self.hole_combo.addItem("(no rule holes for this face)", userData="")
+            self.canvas.hole_numbers = {}
             return
-        for name in names:
-            is_placed = name in used or (canonical_hole_key(name) in used_keys)
+        for idx, name in enumerate(names, start=1):
+            hole_numbers[name] = idx
+            ck = canonical_hole_key(name)
+            if ck and ck not in hole_numbers:
+                hole_numbers[ck] = idx
+            is_placed = name in used or (ck in used_keys)
             suffix = " — Placed" if is_placed else " — Missing"
             self.hole_combo.addItem(f"{name}{suffix}", userData=name)
-            item = QListWidgetItem(f"{name}   ({'Placed' if is_placed else 'Unplaced'})")
+            item = QListWidgetItem(f"#{idx}  {name}   ({'Placed' if is_placed else 'Unplaced'})")
             item.setData(Qt.ItemDataRole.UserRole, name)
             item.setIcon(make_svg_icon("check" if is_placed else "alert", c["pass"] if is_placed else c["warn"], 13))
             self.hole_list.addItem(item)
+        self.canvas.hole_numbers = hole_numbers
+        self._sync_hole_list_selection()
 
     def _on_hole_list_clicked(self, item: QListWidgetItem) -> None:
+        if self._busy_flag or self._syncing_list:
+            return
+        name = str(item.data(Qt.ItemDataRole.UserRole) or "").strip()
+        if not name:
+            return
+        idx_combo = self.hole_combo.findData(name)
+        if idx_combo >= 0:
+            self.hole_combo.setCurrentIndex(idx_combo)
+        self._on_place()
+
+    def _on_hole_list_double_clicked(self, item: QListWidgetItem) -> None:
         if self._busy_flag:
             return
         name = str(item.data(Qt.ItemDataRole.UserRole) or "").strip()
@@ -895,6 +1711,16 @@ class RoiEditorDialog(QDialog):
         idx_combo = self.hole_combo.findData(name)
         if idx_combo >= 0:
             self.hole_combo.setCurrentIndex(idx_combo)
+        existing = self._find_ellipse_index_for_name(name)
+        if existing >= 0:
+            self.canvas.selected = existing
+            self.canvas.place_name = None
+            self.canvas.unsetCursor()
+            self.canvas.focus_ellipse(existing, zoom=2.5)
+            self.status.setText(f"Focused on {name} (2.5×). Wheel to zoom · 0/F to fit.")
+            self._update_readout()
+            self.canvas.setFocus(Qt.FocusReason.OtherFocusReason)
+            return
         self._on_place()
 
     def _on_geometry_spin_changed(self) -> None:
@@ -981,11 +1807,13 @@ class RoiEditorDialog(QDialog):
     def _apply_captured_frame(self, face: str, frame, keep_ellipses: bool = False) -> None:
         h, w = frame.shape[:2]
         self._frame_size = (w, h)
+        self._last_frame = frame.copy() if frame is not None else None
         self.canvas.set_frame(frame)
         self.canvas.place_name = None
         self.canvas._drag = None
         path = self._roi_path(face)
         if not keep_ellipses:
+            self.canvas.reset_view()
             ellipses, calib_w, calib_h = _load_circles(path)
             if calib_w and calib_h and (calib_w != w or calib_h != h):
                 scale = min(w / float(calib_w), h / float(calib_h))
@@ -1016,15 +1844,7 @@ class RoiEditorDialog(QDialog):
         if not name:
             QMessageBox.information(self, "Edit hole ROIs", "Pick a hole name from the rule list.")
             return
-        try:
-            from connectivity_rules_io import canonical_hole_key
-        except ImportError:
-            canonical_hole_key = lambda x: str(x or "").strip().upper()
-        key = canonical_hole_key(name)
-        existing = next(
-            (i for i, e in enumerate(self.canvas.ellipses) if e["name"] == name or (key and canonical_hole_key(e["name"]) == key)),
-            -1,
-        )
+        existing = self._find_ellipse_index_for_name(name)
         if existing >= 0:
             self.canvas.selected = existing
             self.canvas.place_name = None
@@ -1034,9 +1854,10 @@ class RoiEditorDialog(QDialog):
             self.canvas.update()
             self.canvas.setFocus(Qt.FocusReason.OtherFocusReason)
             return
+        r = int(round(self._default_placement_radius()))
         self.canvas.place_name = name
         self.canvas.setCursor(Qt.CursorShape.CrossCursor)
-        self.status.setText(f"Click on the image to place {name} (~40×40). Esc cancels.")
+        self.status.setText(f"Click on the image to place {name} (r={r}px). Wheel to zoom · Esc cancels.")
         self.canvas.update()
         self.canvas.setFocus(Qt.FocusReason.OtherFocusReason)
 
@@ -1068,12 +1889,13 @@ class RoiEditorDialog(QDialog):
                 return
             name = unused[0]
         cx, cy = self.canvas._clamp_xy(x, y)
+        r = self._default_placement_radius()
         self.canvas.ellipses.append({
             "name": name,
             "cx": cx,
             "cy": cy,
-            "w": DEFAULT_AXIS,
-            "h": DEFAULT_AXIS,
+            "w": r,
+            "h": r,
             "angle": 0.0,
         })
         self.canvas.selected = len(self.canvas.ellipses) - 1
@@ -1116,6 +1938,7 @@ class RoiEditorDialog(QDialog):
 
     def _update_readout(self, sync_spins: bool = True) -> None:
         e = self.canvas.selected_ellipse()
+        self._sync_hole_list_selection()
         if e is None:
             self.readout.setText("No selection")
             if sync_spins:
@@ -1150,6 +1973,38 @@ class RoiEditorDialog(QDialog):
         self._refresh_hole_combo(self._current_face())
         self.canvas.setFocus(Qt.FocusReason.OtherFocusReason)
 
+    def _save_reference_snapshot(self, face: str, roi_path: str) -> Optional[str]:
+        """Atomically save ref_cam{idx}.png alongside hole_positions_cam{idx}.json."""
+        if self._last_frame is None:
+            return None
+        ref_basename = face_ref_image_basename(face)
+        ref_dir = os.path.dirname(roi_path) or "."
+        os.makedirs(ref_dir, exist_ok=True)
+        ref_path = os.path.join(ref_dir, ref_basename)
+        tmp_path = os.path.join(ref_dir, f".{ref_basename}.tmp.png")
+        try:
+            wrote = False
+            try:
+                import cv2
+
+                wrote = bool(cv2.imwrite(tmp_path, self._last_frame))
+            except Exception:
+                wrote = False
+            if not wrote:
+                qimg = _bgr_to_qimage(self._last_frame)
+                wrote = bool(qimg.save(tmp_path, "PNG"))
+            if not wrote or not os.path.isfile(tmp_path):
+                return None
+            os.replace(tmp_path, ref_path)
+            return ref_basename
+        except OSError:
+            try:
+                if os.path.isfile(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+            return None
+
     def _on_save(self) -> None:
         if self._busy_flag:
             return
@@ -1163,7 +2018,8 @@ class RoiEditorDialog(QDialog):
         )
         self._set_busy(True, "Applying ROIs…", busy_detail)
         try:
-            _save_circles(path, self.canvas.ellipses, w, h)
+            ref_basename = self._save_reference_snapshot(face, path)
+            _save_circles(path, self.canvas.ellipses, w, h, ref_image=ref_basename)
         except OSError as exc:
             self._set_busy(False)
             QMessageBox.critical(self, "Edit hole ROIs", f"Could not write:\n{path}\n{exc}")

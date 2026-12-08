@@ -128,6 +128,13 @@ def face_roi_basename(face: str) -> str:
     return f"hole_positions_cam{idx}.json"
 
 
+def face_ref_image_basename(face: str) -> str:
+    """Reference snapshot saved alongside hole_positions_cam{idx}.json for manifold offset tracking."""
+    letter = str(face).strip().upper()
+    idx = FACE_ORDER.index(letter) if letter in FACE_ORDER else 0
+    return f"ref_cam{idx}.png"
+
+
 def load_last_session(config_dir: str) -> Dict[str, Any]:
     path = os.path.join(config_dir, LAST_SESSION_FILE)
     data = _load_json(path) if os.path.isfile(path) else None

@@ -34,6 +34,21 @@ from radiometry import (
     build_roi_patch_specs,
     measure_roi_patch,
 )
+from manifold_tracker import (
+    ManifoldTracker,
+    TrackingState,
+    shift_roi_patch_specs,
+    transform_roi_geometry,
+)
+
+try:
+    from config_loader import face_ref_image_basename as _face_ref_image_basename
+except ImportError:
+    def _face_ref_image_basename(face: str) -> str:
+        letter = str(face).strip().upper()
+        order = "ABCDEF"
+        idx = order.index(letter) if letter in order else 0
+        return f"ref_cam{idx}.png"
 
 
 def _hole_key(value: Any) -> str:
@@ -62,6 +77,7 @@ def _cv2_safe_text(text: str) -> str:
         .replace("Ø", "DIA ")
         .replace("ø", "DIA ")
         .replace("→", "->")
+        .replace("°", "deg")
     )
 
 
@@ -280,11 +296,26 @@ class CameraWorker:
         
         # Pre-computed tight-bbox ROI specs (built once after first frame size is known)
         self.roi_specs: Dict[str, RoiPatchSpec] = {}
+        self._base_roi_specs: Dict[str, RoiPatchSpec] = {}
         self.roi_masks: Dict[str, np.ndarray] = {}
         self.roi_mask_bools: Dict[str, np.ndarray] = {}  # legacy dict (populated lazily if needed)
         self._masks_built = False
         self._frame_size: Optional[Tuple[int, int]] = None  # (h, w)
         self._capture_props_report: Dict[str, Any] = {}
+
+        # Real-time laser-immune rigid manifold offset tracking
+        self.tracker = ManifoldTracker(
+            enabled=bool(self.capture_settings.get("tracking_enabled", True))
+        )
+        self._ref_image_bgr: Optional[np.ndarray] = None
+        self._ref_image_path: Optional[str] = None
+        self._active_track_offset: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+        self._last_tracking_state: TrackingState = TrackingState(
+            enabled=self.tracker.enabled,
+            state="off" if not self.tracker.enabled else "no_ref",
+        )
+        self._last_track_time: float = 0.0
+        self._track_frame_counter: int = 0
         
         # Display frame size (send compressed frames to reduce IPC overhead)
         self.display_size = (
@@ -357,7 +388,27 @@ class CameraWorker:
                 
                 # Initialize detection history
                 self.detection_history[name] = []
-            
+
+            # Load sibling reference image (ref_cam{idx}.png or data["ref_image"]) for offset tracking
+            cfg_dir = os.path.dirname(os.path.abspath(self.config_file))
+            ref_name = data.get("ref_image") or _face_ref_image_basename(self.face)
+            ref_path = ref_name if os.path.isabs(str(ref_name)) else os.path.join(cfg_dir, str(ref_name))
+            self._ref_image_path = ref_path
+            self._ref_image_bgr = None
+            if os.path.isfile(ref_path):
+                ref_img = cv2.imread(ref_path, cv2.IMREAD_COLOR)
+                if ref_img is not None and ref_img.size > 0:
+                    self._ref_image_bgr = ref_img
+                    self.trace.emit(
+                        f"Loaded tracking reference {ref_path} "
+                        f"({ref_img.shape[1]}x{ref_img.shape[0]})"
+                    )
+            if self._ref_image_bgr is None:
+                self.tracker.clear_reference()
+            self._active_track_offset = (0.0, 0.0, 0.0)
+            self._base_roi_specs = {}
+            self._last_track_time = 0.0
+
             self.trace.emit(f"Loaded {len(self.rois)} ROIs from {self.config_file}")
             self._masks_built = False  # Force mask rebuild on next frame
             return True
@@ -383,14 +434,42 @@ class CameraWorker:
         self._roi_scale = (scale, scale)
         self._roi_origin = ((frame_w - used_w) / 2.0, (frame_h - used_h) / 2.0)
 
-    def _scaled_roi(self, roi: Dict[str, Any]) -> Tuple[int, int, int, int, float]:
+    def _scaled_roi(self, roi: Dict[str, Any], apply_tracking: bool = True) -> Tuple[int, int, int, int, float]:
         sx, sy = self._roi_scale
         ox, oy = self._roi_origin
         cx = int(round(roi["cx"] * sx + ox))
         cy = int(round(roi["cy"] * sy + oy))
         w = max(1, int(round(roi.get("w", roi.get("radius", 20)) * sx)))
         h = max(1, int(round(roi.get("h", roi.get("radius", 20)) * sy)))
-        return cx, cy, w, h, float(roi.get("angle", 0))
+        angle = float(roi.get("angle", 0))
+        if apply_tracking and self._frame_size is not None:
+            dx, dy, dtheta = self._active_track_offset
+            if abs(dx) >= 0.5 or abs(dy) >= 0.5 or abs(dtheta) >= 0.05:
+                fh, fw = self._frame_size
+                cx, cy, w, h, angle = transform_roi_geometry(
+                    cx, cy, w, h, angle, dx, dy, dtheta, fw / 2.0, fh / 2.0
+                )
+        return cx, cy, w, h, float(angle)
+
+    def _apply_active_tracking_offset(self, dx: float, dy: float, dtheta: float) -> None:
+        """Apply a quantized rigid offset to active ROI specs using fast shift when rotation is negligible."""
+        self._active_track_offset = (float(dx), float(dy), float(dtheta))
+        if self._frame_size is None or not self._base_roi_specs:
+            return
+        fh, fw = self._frame_size
+        if abs(dx) < 0.5 and abs(dy) < 0.5 and abs(dtheta) < 0.25:
+            self.roi_specs = dict(self._base_roi_specs)
+            return
+        if abs(dtheta) < 0.25:
+            shifted = shift_roi_patch_specs(
+                self._base_roi_specs, int(round(dx)), int(round(dy)), fh, fw
+            )
+            if shifted is not None:
+                self.roi_specs = shifted
+                return
+        self.roi_specs = build_roi_patch_specs(
+            self.rois, fh, fw, scale_fn=lambda r: self._scaled_roi(r, apply_tracking=True)
+        )
 
     def _build_roi_masks(self, frame_h: int, frame_w: int):
         """Pre-compute tight-bbox ROI patch specs once when frame size is known."""
@@ -398,14 +477,103 @@ class CameraWorker:
         self.roi_mask_bools = {}
         self._frame_size = (frame_h, frame_w)
         self._sync_roi_scale(frame_w, frame_h)
-        self.roi_specs = build_roi_patch_specs(
-            self.rois, frame_h, frame_w, scale_fn=self._scaled_roi
+        base_specs = build_roi_patch_specs(
+            self.rois, frame_h, frame_w, scale_fn=lambda r: self._scaled_roi(r, apply_tracking=False)
         )
+        self._base_roi_specs = dict(base_specs)
+        self.roi_specs = dict(base_specs)
         self._masks_built = True
+
+        if self._ref_image_bgr is not None:
+            ref_img = self._ref_image_bgr
+            if ref_img.shape[0] != frame_h or ref_img.shape[1] != frame_w:
+                ref_img = cv2.resize(ref_img, (frame_w, frame_h), interpolation=cv2.INTER_AREA)
+            base_rois_scaled = [self._scaled_roi(r, apply_tracking=False) for r in self.rois]
+            self.tracker.set_reference(ref_img, rois_scaled=base_rois_scaled)
+            self._last_tracking_state = TrackingState(
+                enabled=self.tracker.enabled,
+                state="off" if not self.tracker.enabled else "locked",
+                dx=0.0,
+                dy=0.0,
+                dtheta_deg=0.0,
+                confidence=1.0 if self.tracker.enabled else 0.0,
+                inliers=0,
+                method="none",
+            )
+        else:
+            self.tracker.clear_reference()
+            self._last_tracking_state = TrackingState(
+                enabled=self.tracker.enabled,
+                state="off" if not self.tracker.enabled else "no_ref",
+            )
+
+        if self._active_track_offset != (0.0, 0.0, 0.0):
+            self._apply_active_tracking_offset(*self._active_track_offset)
+
         self.trace.emit(
             f"Built {len(self.roi_specs)} ROI patch specs "
-            f"({frame_w}x{frame_h}, scale {self._roi_scale[0]:.2f}x{self._roi_scale[1]:.2f})"
+            f"({frame_w}x{frame_h}, scale {self._roi_scale[0]:.2f}x{self._roi_scale[1]:.2f}, "
+            f"tracker_ref={self.tracker.has_reference})"
         )
+
+    def _update_tracking(
+        self,
+        frame: np.ndarray,
+        is_held_frame: bool = False,
+        frame_ok: bool = True,
+        force: bool = False,
+    ) -> TrackingState:
+        """
+        Throttled (~2 Hz) rigid manifold offset update. Runs before process_frame()
+        in the worker loop so per-frame radiometry stays untouched and < 5 ms.
+        """
+        if frame is None or getattr(frame, "size", 0) == 0:
+            return self._last_tracking_state
+
+        fh, fw = frame.shape[:2]
+        if not self._masks_built or self._frame_size != (fh, fw):
+            self._build_roi_masks(fh, fw)
+
+        if not self.tracker.enabled:
+            self._last_tracking_state = TrackingState(enabled=False, state="off")
+            return self._last_tracking_state
+
+        if not self.tracker.has_reference:
+            self._last_tracking_state = TrackingState(enabled=True, state="no_ref")
+            return self._last_tracking_state
+
+        now = time.monotonic()
+        self._track_frame_counter += 1
+        if not force and self._last_track_time > 0.0 and (now - self._last_track_time) < 0.45:
+            return self._last_tracking_state
+        self._last_track_time = now
+
+        laser_active = any(bool(d.get("raw_detection")) for d in self.last_detections)
+        try:
+            state = self.tracker.update(
+                frame,
+                laser_active=laser_active,
+                is_held=bool(is_held_frame),
+                frame_ok=bool(frame_ok),
+            )
+            self._last_tracking_state = state
+
+            if state.state == "locked":
+                cur_dx, cur_dy, cur_dt = self._active_track_offset
+                q_dx = float(round(state.dx))
+                q_dy = float(round(state.dy))
+                q_dt = 0.0 if abs(state.dtheta_deg) < 0.25 else round(state.dtheta_deg * 4.0) / 4.0
+                if (
+                    abs(q_dx - cur_dx) >= 1.0
+                    or abs(q_dy - cur_dy) >= 1.0
+                    or abs(q_dt - cur_dt) >= 0.25
+                ):
+                    self._apply_active_tracking_offset(q_dx, q_dy, q_dt)
+        except Exception as exc:
+            self.trace.maybe("track_exc", f"tracking error: {exc!r}", first=5, every=25)
+            return self._last_tracking_state
+
+        return state
 
     def detect_green_laser_in_roi(self, green_mask, b_ch, g_ch, r_ch, roi):
         """
@@ -775,6 +943,7 @@ class CameraWorker:
             'timestamp_epoch': timestamp.timestamp(),
             'is_held_frame': bool(is_held_frame),
             'detections': detections,
+            'tracking': self._last_tracking_state.to_dict(),
             'health': {
                 'connected': self.is_connected,
                 'fps': self.fps_actual,
@@ -836,7 +1005,9 @@ class CameraWorker:
                 cv2.ellipse(display, (cx, cy), (w, h), angle, 0, 360, (14, 16, 22), halo_thick, cv2.LINE_AA)
                 cv2.ellipse(display, (cx, cy), (w, h), angle, 0, 360, color, thickness, cv2.LINE_AA)
 
-            if is_input:
+            if is_input and is_output:
+                prefix = "IN/OUT "
+            elif is_input:
                 prefix = "IN "
             elif is_output:
                 prefix = "OUT "
@@ -902,16 +1073,8 @@ class CameraWorker:
                 )
 
         # Draw target indicator banner with dark backdrop and crisp white text
-        banner_text = None
-        banner_color = None
-        if self.highlight_inputs or self.target_hole_id:
-            shown = ", ".join(sorted(self.highlight_inputs)) or str(self.target_hole_id)
-            banner_text = _cv2_safe_text(f"INSERT: {shown}")
-            banner_color = (255, 200, 0)
-        elif self.highlight_outputs:
-            shown = ", ".join(sorted(self.highlight_outputs))
-            banner_text = _cv2_safe_text(f"LOOK: {shown}")
-            banner_color = (35, 205, 255)
+        banner_text, banner_color = self._build_overlay_banner()
+        banner_right_x = 0
         if banner_text and banner_color:
             b_scale = 0.56 * res_scale
             b_thick = max(1, int(round(1.5 * res_scale)))
@@ -920,17 +1083,18 @@ class CameraWorker:
             (bw, bh), bbase = cv2.getTextSize(banner_text, cv2.FONT_HERSHEY_SIMPLEX, b_scale, b_thick)
             bx = max(8, int(round(10 * res_scale)))
             by = h_frame - max(10, int(round(12 * res_scale)))
+            banner_right_x = min(w_frame - 4, bx + bw + b_pad_x)
             cv2.rectangle(
                 display,
                 (bx - b_pad_x, by - bh - b_pad_y),
-                (min(w_frame - 4, bx + bw + b_pad_x), by + bbase + b_pad_y),
+                (banner_right_x, by + bbase + b_pad_y),
                 (16, 18, 24),
                 -1,
             )
             cv2.rectangle(
                 display,
                 (bx - b_pad_x, by - bh - b_pad_y),
-                (min(w_frame - 4, bx + bw + b_pad_x), by + bbase + b_pad_y),
+                (banner_right_x, by + bbase + b_pad_y),
                 banner_color,
                 max(1, int(round(1.4 * res_scale))),
             )
@@ -945,7 +1109,82 @@ class CameraWorker:
                 cv2.LINE_AA,
             )
 
+        # Draw compact tracking status pill in bottom-right (or top-right if bottom-left banner is wide)
+        pill_text, pill_color = self._build_tracking_pill()
+        if pill_text and pill_color:
+            p_scale = 0.44 * res_scale
+            p_thick = max(1, int(round(1.3 * res_scale)))
+            p_pad_x = max(5, int(round(6 * res_scale)))
+            p_pad_y = max(3, int(round(4 * res_scale)))
+            (pw, ph), pbase = cv2.getTextSize(pill_text, cv2.FONT_HERSHEY_SIMPLEX, p_scale, p_thick)
+            margin_x = max(8, int(round(10 * res_scale)))
+            px = max(8, w_frame - pw - p_pad_x - margin_x)
+            py = h_frame - max(10, int(round(12 * res_scale)))
+            pill_left_x = max(2, px - p_pad_x)
+            if banner_right_x > 0 and pill_left_x <= banner_right_x + max(6, int(round(8 * res_scale))):
+                py = ph + p_pad_y + max(8, int(round(8 * res_scale)))
+            cv2.rectangle(
+                display,
+                (pill_left_x, max(2, py - ph - p_pad_y)),
+                (min(w_frame - 2, px + pw + p_pad_x), min(h_frame - 2, py + pbase + p_pad_y)),
+                (16, 18, 24),
+                -1,
+            )
+            cv2.rectangle(
+                display,
+                (pill_left_x, max(2, py - ph - p_pad_y)),
+                (min(w_frame - 2, px + pw + p_pad_x), min(h_frame - 2, py + pbase + p_pad_y)),
+                pill_color,
+                max(1, int(round(1.4 * res_scale))),
+            )
+            cv2.putText(
+                display,
+                pill_text,
+                (px, py),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                p_scale,
+                (255, 255, 255),
+                p_thick,
+                cv2.LINE_AA,
+            )
+
         return display
+
+    def _build_overlay_banner(self) -> Tuple[Optional[str], Optional[Tuple[int, int, int]]]:
+        """Build bottom-left OpenCV role banner text and BGR accent color (supports dual-role faces)."""
+        has_in = bool(self.highlight_inputs or self.target_hole_id)
+        has_out = bool(self.highlight_outputs)
+        if has_in and has_out:
+            in_shown = ", ".join(sorted(self.highlight_inputs)) or str(self.target_hole_id)
+            out_shown = ", ".join(sorted(self.highlight_outputs))
+            return _cv2_safe_text(f"INSERT: {in_shown} | LOOK: {out_shown}"), (255, 200, 0)
+        if has_in:
+            shown = ", ".join(sorted(self.highlight_inputs)) or str(self.target_hole_id)
+            return _cv2_safe_text(f"INSERT: {shown}"), (255, 200, 0)
+        if has_out:
+            shown = ", ".join(sorted(self.highlight_outputs))
+            return _cv2_safe_text(f"LOOK: {shown}"), (35, 205, 255)
+        return None, None
+
+    def _build_tracking_pill(self) -> Tuple[Optional[str], Optional[Tuple[int, int, int]]]:
+        """Build compact bottom-right tracking status pill text and BGR border color."""
+        st = self._last_tracking_state
+        if not st.enabled or st.state in ("off", "no_ref"):
+            return None, None
+        if st.state == "locked":
+            if abs(st.dx) >= 1.0 or abs(st.dy) >= 1.0 or abs(st.dtheta_deg) >= 0.25:
+                return (
+                    _cv2_safe_text(f"TRK {st.dx:+.0f},{st.dy:+.0f}px {st.dtheta_deg:+.1f}°"),
+                    (95, 235, 80),
+                )
+            return "TRK LOCKED", (80, 175, 95)
+        if st.state == "frozen":
+            return "TRK HOLD", (35, 205, 255)
+        if st.state == "out_of_range":
+            return "TRK LIMIT", (70, 80, 245)
+        if st.state == "lost":
+            return "TRK LOST", (50, 140, 245)
+        return None, None
     
     def run(self):
         """Main capture loop. Call this in a separate process."""
@@ -1141,6 +1380,9 @@ class CameraWorker:
             if proc_ms > 80:
                 self.trace.maybe("slow_proc", f"process_frame slow {proc_ms:.0f}ms", first=3, every=20)
             self.last_detections = result['detections']
+            # Run tracking after process_frame so laser_active reflects the current frame (zero 1-frame stale lag)
+            self._update_tracking(frame, is_held_frame=is_held_frame, frame_ok=not live_bad)
+            result['tracking'] = self._last_tracking_state.to_dict()
 
             if self.display_queue:
                 try:
@@ -1257,6 +1499,117 @@ class CameraWorker:
                 f"command set_capture_props applied={report.get('applied')} "
                 f"readback={report.get('readback')} warn={report.get('warnings')}"
             )
+            return
+        if action == "set_tracking":
+            enabled = bool(cmd.get("enabled", True))
+            self.tracker.set_enabled(enabled)
+            if not enabled:
+                self._active_track_offset = (0.0, 0.0, 0.0)
+                if self._base_roi_specs:
+                    self.roi_specs = dict(self._base_roi_specs)
+                self._last_tracking_state = TrackingState(enabled=False, state="off")
+            else:
+                self._last_track_time = 0.0
+                self._last_tracking_state = TrackingState(
+                    enabled=True,
+                    state="locked" if self.tracker.has_reference else "no_ref",
+                    dx=self._active_track_offset[0],
+                    dy=self._active_track_offset[1],
+                    dtheta_deg=self._active_track_offset[2],
+                )
+            self._send_worker_event({
+                "action": "set_tracking",
+                "face": self.face,
+                "ok": True,
+                "enabled": enabled,
+            })
+            self.trace.emit(f"command set_tracking enabled={enabled}")
+            return
+        if action == "lock_reference":
+            persist = bool(cmd.get("persist", False))
+            frame = self._last_good
+            if frame is None:
+                self._send_worker_event({
+                    "action": "lock_reference",
+                    "face": self.face,
+                    "ok": False,
+                    "error": "no_last_good_frame",
+                })
+                self.trace.emit("command lock_reference: no last-good frame")
+                return
+            fh, fw = frame.shape[:2]
+            if not self._masks_built or self._frame_size != (fh, fw):
+                self._build_roi_masks(fh, fw)
+            self._ref_image_bgr = frame.copy()
+            base_rois_scaled = [self._scaled_roi(r, apply_tracking=False) for r in self.rois]
+            self.tracker.set_reference(self._ref_image_bgr, rois_scaled=base_rois_scaled)
+            self._active_track_offset = (0.0, 0.0, 0.0)
+            if self._base_roi_specs:
+                self.roi_specs = dict(self._base_roi_specs)
+            self._last_track_time = 0.0
+            self._last_tracking_state = TrackingState(
+                enabled=self.tracker.enabled,
+                state="off" if not self.tracker.enabled else "locked",
+                dx=0.0,
+                dy=0.0,
+                dtheta_deg=0.0,
+                confidence=1.0 if self.tracker.enabled else 0.0,
+                inliers=0,
+                method="none",
+            )
+            saved_path = None
+            persist_ok = True
+            if persist:
+                cfg_dir = os.path.dirname(os.path.abspath(self.config_file))
+                target_path = self._ref_image_path or os.path.join(
+                    cfg_dir, _face_ref_image_basename(self.face)
+                )
+                try:
+                    os.makedirs(os.path.dirname(target_path), exist_ok=True)
+                    tmp_path = target_path + ".tmp.png"
+                    ok_wr = cv2.imwrite(tmp_path, self._ref_image_bgr)
+                    if ok_wr:
+                        os.replace(tmp_path, target_path)
+                        saved_path = target_path
+                        self._ref_image_path = target_path
+                    else:
+                        persist_ok = False
+                        if os.path.exists(tmp_path):
+                            os.remove(tmp_path)
+                except Exception as exc:
+                    persist_ok = False
+                    self.trace.emit(f"command lock_reference persist error: {exc}")
+            self._send_worker_event({
+                "action": "lock_reference",
+                "face": self.face,
+                "ok": bool(persist_ok),
+                "persisted": bool(saved_path is not None),
+                "ref_path": saved_path,
+            })
+            self.trace.emit(
+                f"command lock_reference ok={persist_ok} persist={persist} path={saved_path}"
+            )
+            return
+        if action == "reset_offset":
+            self.tracker.reset_offset()
+            self._active_track_offset = (0.0, 0.0, 0.0)
+            if self._base_roi_specs:
+                self.roi_specs = dict(self._base_roi_specs)
+            self._last_track_time = 0.0
+            self._last_tracking_state = TrackingState(
+                enabled=self.tracker.enabled,
+                state=(
+                    "off"
+                    if not self.tracker.enabled
+                    else ("locked" if self.tracker.has_reference else "no_ref")
+                ),
+            )
+            self._send_worker_event({
+                "action": "reset_offset",
+                "face": self.face,
+                "ok": True,
+            })
+            self.trace.emit("command reset_offset")
             return
         self.trace.emit(f"command ignored action={action!r}")
 

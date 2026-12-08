@@ -880,6 +880,18 @@ def main():
                     for camera_id, frame in latest_frames.items():
                         dashboard.update_frame(camera_id, frame)
 
+                # 1b. Drain non-ROI worker ACKs from snapshot_queue so tracking command ACKs never pile up
+                if not getattr(dashboard, "_roi_session_open", False):
+                    ack_drained = 0
+                    while ack_drained < 16:
+                        try:
+                            snapshot_queue.get_nowait()
+                            ack_drained += 1
+                        except queue.Empty:
+                            break
+                        except Exception:
+                            break
+
                 # 2. Drain result queue
                 try:
                     result_drained = 0
@@ -897,6 +909,8 @@ def main():
                         fps = result.get('health', {}).get('fps', 0)
                         dets = sum(1 for d in result.get('detections', []) if d.get('laser'))
                         dashboard.update_health(cid, fps, dets)
+                        if result.get('tracking') and hasattr(dashboard, 'update_tracking'):
+                            dashboard.update_tracking(cid, result['tracking'])
                         # Show live detected holes so operator can see if pipeline has detections
                         detected = list(engine.get_state_summary().get('detected_holes', []))
                         dashboard.update_detected_state(detected)

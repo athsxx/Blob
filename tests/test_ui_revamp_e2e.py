@@ -3,6 +3,7 @@ Light/Dark theming, all buttons/signals, modals, and ROI placement/movement/rend
 """
 import json
 import os
+import queue
 import shutil
 import sys
 import tempfile
@@ -201,15 +202,22 @@ class UiRevampEndToEndTests(unittest.TestCase):
             win.set_camera_layout_mode("grid")
             self.assertEqual(win._camera_layout_mode, "grid")
             self.assertEqual(win.camera_grid.count(), 6)
-            # Feed scales edge-to-edge (cut-to-cut) to fill feed_label completely
+            # Feed scales with KeepAspectRatio inside feed_label (zero clipping, preserved aspect ratio)
             sample_frame = np.full((400, 640, 3), 40, dtype=np.uint8)
             cw_a = win.camera_widgets["CAM_A"]
             cw_a.update_frame(sample_frame)
             self.app.processEvents()
             pm = cw_a.feed_label.pixmap()
             self.assertIsNotNone(pm)
-            self.assertEqual(pm.width(), cw_a.feed_label.width())
-            self.assertEqual(pm.height(), cw_a.feed_label.height())
+            self.assertGreater(pm.width(), 0)
+            self.assertGreater(pm.height(), 0)
+            self.assertLessEqual(pm.width(), cw_a.feed_label.width())
+            self.assertLessEqual(pm.height(), cw_a.feed_label.height())
+            self.assertTrue(
+                pm.width() == cw_a.feed_label.width() or pm.height() == cw_a.feed_label.height(),
+                "KeepAspectRatio must fit tightly against at least one axis",
+            )
+            self.assertAlmostEqual(pm.width() / pm.height(), 640 / 400, delta=0.05)
 
             win.btn_stop.click()
             self.assertIn("stop", events)
@@ -399,6 +407,240 @@ class UiRevampEndToEndTests(unittest.TestCase):
             adlg.combo_template.setCurrentIndex(idx_xlsx)
             self.assertFalse(adlg._xlsx_row_widget.isHidden())
             adlg.close()
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_focus_mode_adaptive_layouts_solo_pin_laser_states_and_tracking(self):
+        tmp = self._make_temp_config()
+        try:
+            cdir = os.path.join(tmp, "config")
+            win = DashboardWindow(
+                total_rules=74,
+                cameras=[],
+                project_root=ROOT,
+                config_dir=cdir,
+                cameras_file=os.path.join(cdir, "cameras.json"),
+            )
+            win.resize(1440, 860)
+            win.stacked_widget.setCurrentIndex(4)
+            win.show()
+            self.app.processEvents()
+
+            def _pos(face: str):
+                cw = win.camera_widgets[f"CAM_{face}"]
+                idx = win.camera_grid.indexOf(cw)
+                self.assertGreaterEqual(idx, 0, f"CAM_{face} not found in camera_grid")
+                return win.camera_grid.getItemPosition(idx)
+
+            # 1. Focus mode with Idle Rail ON across 1, 2, 3, and 4 active faces
+            win.set_camera_layout_mode("focus")
+            self.assertFalse(win.btn_idle_rail.isHidden())
+            self.assertTrue(win._idle_rail_visible)
+            self.assertTrue(win.idle_pill_bar.isHidden())
+
+            # 1 active: 1x1 hero on row 0 spanning 5 cols + 5 idle on row 1
+            win._active_step_faces = ["A"]
+            win._laid_out_faces = None
+            win._layout_cameras()
+            self.app.processEvents()
+            self.assertEqual(win.camera_grid.count(), 6)
+            self.assertEqual(_pos("A"), (0, 0, 1, 5))
+            for col_i, f in enumerate("BCDEF"):
+                self.assertEqual(_pos(f), (1, col_i, 1, 1))
+
+            # 2 active: left col (stretch 17) 2 stacked + right col (stretch 10) 4 idle stacked
+            win._active_step_faces = ["A", "B"]
+            win._laid_out_faces = None
+            win._layout_cameras()
+            self.app.processEvents()
+            self.assertEqual(win.camera_grid.count(), 6)
+            self.assertEqual(_pos("A"), (0, 0, 2, 1))
+            self.assertEqual(_pos("B"), (2, 0, 2, 1))
+            self.assertEqual(win.camera_grid.columnStretch(0), 17)
+            self.assertEqual(win.camera_grid.columnStretch(1), 10)
+            for row_i, f in enumerate("CDEF"):
+                self.assertEqual(_pos(f), (row_i, 1, 1, 1))
+
+            # 3 active: top 2x2 (equal colSpan=3 each) + bottom row 3 idle (colSpan=2 each)
+            win._active_step_faces = ["A", "B", "C"]
+            win._laid_out_faces = None
+            win._layout_cameras()
+            self.app.processEvents()
+            self.assertEqual(win.camera_grid.count(), 6)
+            self.assertEqual(_pos("A"), (0, 0, 1, 3))
+            self.assertEqual(_pos("B"), (0, 3, 1, 3))
+            self.assertEqual(_pos("C"), (1, 0, 1, 3))
+            for idx_i, f in enumerate("DEF"):
+                self.assertEqual(_pos(f), (2, idx_i * 2, 1, 2))
+
+            # 4 active: top 2x2 EQUAL colSpan=1 widths (fixes old [1,2,1,2] bug!) + 2 idle on row 2
+            win._active_step_faces = ["A", "B", "C", "D"]
+            win._laid_out_faces = None
+            win._layout_cameras()
+            self.app.processEvents()
+            self.assertEqual(win.camera_grid.count(), 6)
+            self.assertEqual(_pos("A"), (0, 0, 1, 1))
+            self.assertEqual(_pos("B"), (0, 1, 1, 1))
+            self.assertEqual(_pos("C"), (1, 0, 1, 1))
+            self.assertEqual(_pos("D"), (1, 1, 1, 1))
+            self.assertEqual(win.camera_grid.columnStretch(0), win.camera_grid.columnStretch(1))
+            self.assertEqual(_pos("E"), (2, 0, 1, 1))
+            self.assertEqual(_pos("F"), (2, 1, 1, 1))
+
+            # 2. Idle Rail OFF -> 28px Idle Health Pill Bar + 100% stage for active feeds
+            win.btn_idle_rail.click()
+            self.app.processEvents()
+            self.assertFalse(win._idle_rail_visible)
+            self.assertEqual(win.btn_idle_rail.text(), "Idle: Bar")
+            self.assertFalse(win.idle_pill_bar.isHidden())
+            self.assertEqual(win.idle_pill_bar.height(), 28)
+            self.assertEqual(win.camera_grid.count(), 4)
+            self.assertFalse(win._idle_pills["E"].isHidden())
+            self.assertFalse(win._idle_pills["F"].isHidden())
+            self.assertTrue(win._idle_pills["A"].isHidden())
+
+            # 2 active with Idle Rail OFF -> 1 col x 2 rows stacked landscape
+            win._active_step_faces = ["A", "B"]
+            win._laid_out_faces = None
+            win._layout_cameras()
+            self.app.processEvents()
+            self.assertEqual(win.camera_grid.count(), 2)
+            self.assertEqual(_pos("A"), (0, 0, 1, 1))
+            self.assertEqual(_pos("B"), (1, 0, 1, 1))
+
+            # Stray laser on idle face D highlights idle pill in stray state
+            win.camera_widgets["CAM_D"].set_step_role("idle")
+            win.update_health("CAM_D", 5.0, 1)
+            self.assertEqual(win._idle_pills["D"].property("strayLaser"), "true")
+            self.assertIn("STRAY", win._idle_pills["D"].text())
+
+            # Clicking idle pill D pins Solo 1x1 Inspect on Face D
+            win._idle_pills["D"].click()
+            self.app.processEvents()
+            self.assertEqual(win._solo_face, "D")
+            self.assertFalse(win.solo_banner.isHidden())
+            self.assertIn("Pinned: Face D", win.solo_banner_lbl.text())
+            self.assertEqual(win.camera_grid.count(), 1)
+            self.assertEqual(_pos("D"), (0, 0, 1, 1))
+
+            # Unpin button exits Solo mode
+            win.btn_unpin_solo.click()
+            self.app.processEvents()
+            self.assertIsNone(win._solo_face)
+            self.assertTrue(win.solo_banner.isHidden())
+
+            # 3. Double-click Solo Pin & Unpin + Esc shortcut
+            win.set_camera_layout_mode("grid")
+            self.app.processEvents()
+            cw_b = win.camera_widgets["CAM_B"]
+            dbl = QMouseEvent(
+                QEvent.Type.MouseButtonDblClick,
+                QPointF(20, 20),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            cw_b.mouseDoubleClickEvent(dbl)
+            self.app.processEvents()
+            self.assertEqual(win._solo_face, "B")
+            self.assertEqual(win.camera_grid.count(), 1)
+            self.assertFalse(win.solo_banner.isHidden())
+
+            # Second double-click on pinned tile unpins
+            cw_b.mouseDoubleClickEvent(dbl)
+            self.app.processEvents()
+            self.assertIsNone(win._solo_face)
+            self.assertEqual(win.camera_grid.count(), 6)
+            self.assertTrue(win.solo_banner.isHidden())
+
+            # Esc unpins Solo mode cleanly
+            win.toggle_solo_face("C")
+            self.assertEqual(win._solo_face, "C")
+            win._on_escape_shortcut()
+            self.assertIsNone(win._solo_face)
+
+            # 4. Dedicated 24px header bar, role="both", and live laserDetected / strayLaser states
+            cw_a = win.camera_widgets["CAM_A"]
+            cw_f = win.camera_widgets["CAM_F"]
+            self.assertEqual(cw_a._header_bar.height(), 24)
+            self.assertGreaterEqual(cw_a.feed_label.y(), 24)
+
+            cw_a.set_step_role("both")
+            self.assertEqual(cw_a.property("stepRole"), "both")
+            self.assertEqual(cw_a._role_badge.text(), "IN + OUT")
+            self.assertFalse(cw_a._role_badge.isHidden())
+
+            win.update_health("CAM_A", 5.0, 2)
+            self.assertEqual(cw_a.property("laserDetected"), "true")
+            self.assertEqual(cw_a.property("strayLaser"), "false")
+            self.assertEqual(cw_a._role_badge.text(), "LASER OK")
+            self.assertEqual(cw_a._fps_lbl.text(), "5.0 fps")
+
+            win.update_health("CAM_A", 5.0, 0)
+            self.assertEqual(cw_a.property("laserDetected"), "false")
+            self.assertEqual(cw_a._role_badge.text(), "IN + OUT")
+
+            cw_f.set_step_role("idle")
+            win.update_health("CAM_F", 4.9, 1)
+            self.assertEqual(cw_f.property("strayLaser"), "true")
+            self.assertEqual(cw_f.property("laserDetected"), "false")
+            self.assertEqual(cw_f._role_badge.text(), "STRAY")
+
+            win.update_health("CAM_F", 4.9, 0)
+            self.assertEqual(cw_f.property("strayLaser"), "false")
+            self.assertTrue(cw_f._role_badge.isHidden())
+
+            # 5. Tracking toolbar commands & update_tracking() badge updates
+            queues = {face: queue.Queue() for face in "ABCDEF"}
+            win.bind_worker_ipc(queues, None)
+
+            win.btn_track_toggle.click()
+            self.assertEqual(win.btn_track_toggle.text(), "Track: Off")
+            for face, q in queues.items():
+                self.assertEqual(q.get_nowait(), {"action": "set_tracking", "enabled": False})
+
+            win.btn_track_toggle.click()
+            self.assertEqual(win.btn_track_toggle.text(), "Track: On")
+            for face, q in queues.items():
+                self.assertEqual(q.get_nowait(), {"action": "set_tracking", "enabled": True})
+
+            win.btn_lock_ref.click()
+            for face, q in queues.items():
+                self.assertEqual(q.get_nowait(), {"action": "lock_reference", "persist": True})
+
+            win.btn_reset_track.click()
+            for face, q in queues.items():
+                self.assertEqual(q.get_nowait(), {"action": "reset_offset"})
+
+            win.update_tracking(
+                "CAM_A",
+                {
+                    "enabled": True,
+                    "state": "locked",
+                    "dx": 8.2,
+                    "dy": -3.1,
+                    "dtheta_deg": 0.4,
+                    "confidence": 0.92,
+                    "inliers": 45,
+                    "method": "orb",
+                },
+            )
+            self.assertFalse(cw_a._track_lbl.isHidden())
+            self.assertEqual(cw_a._track_lbl.text(), "+8,-3px")
+
+            win.update_tracking("CAM_A", {"enabled": True, "state": "frozen", "dx": 8.2, "dy": -3.1})
+            self.assertEqual(cw_a._track_lbl.text(), "HOLD")
+
+            win.update_tracking("CAM_A", {"enabled": True, "state": "out_of_range", "dx": 90.0, "dy": 0.0})
+            self.assertEqual(cw_a._track_lbl.text(), "LIMIT")
+
+            win.update_tracking("CAM_A", {"enabled": True, "state": "lost", "dx": 0.0, "dy": 0.0})
+            self.assertEqual(cw_a._track_lbl.text(), "LOST")
+
+            win.update_tracking("CAM_A", {"enabled": False, "state": "off", "dx": 0.0, "dy": 0.0})
+            self.assertTrue(cw_a._track_lbl.isHidden())
+
+            win.close()
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
