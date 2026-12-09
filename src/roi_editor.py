@@ -1303,6 +1303,10 @@ class RoiEditorDialog(QDialog):
         self._syncing_list = False
         self._last_frame: Optional[np.ndarray] = None
         self._frame_size = (1280, 800)
+        # Face whose rings were loaded from a snapshot. Save refuses any other
+        # face so a failed grab cannot write the previous face's rings (or an
+        # empty default canvas) over this face's calibration.
+        self._snapshot_face: Optional[str] = None
         self._subdir = manifold_data_subdirectory(manifold, config_dir)
         folder = manifold_folder_for_label(manifold, config_dir) or self._subdir
         self._rules = load_rules(os.path.join(config_dir, folder, "connectivity_rules.json"))
@@ -1743,6 +1747,14 @@ class RoiEditorDialog(QDialog):
 
     def _capture_current_face(self, keep_ellipses: bool = False) -> None:
         face = self._current_face()
+        if not keep_ellipses:
+            # Drop the previous face immediately. A failed grab must not leave
+            # those rings on screen, where Save would write them onto this face.
+            self._snapshot_face = None
+            self.canvas.ellipses = []
+            self.canvas.selected = -1
+            self.canvas.place_name = None
+            self._refresh_hole_combo(face)
         if self._setup_mode:
             self._capture_setup_face(face, keep_ellipses=keep_ellipses)
             return
@@ -1807,6 +1819,7 @@ class RoiEditorDialog(QDialog):
     def _apply_captured_frame(self, face: str, frame, keep_ellipses: bool = False) -> None:
         h, w = frame.shape[:2]
         self._frame_size = (w, h)
+        self._snapshot_face = face
         self._last_frame = frame.copy() if frame is not None else None
         self.canvas.set_frame(frame)
         self.canvas.place_name = None
@@ -2009,6 +2022,14 @@ class RoiEditorDialog(QDialog):
         if self._busy_flag:
             return
         face = self._current_face()
+        if self._snapshot_face != face:
+            QMessageBox.warning(
+                self,
+                "Edit hole ROIs",
+                f"No snapshot for Face {face}.\n"
+                "Capture a picture before saving, so this face's hole rings are not replaced.",
+            )
+            return
         path = self._roi_path(face)
         w, h = self._frame_size
         busy_detail = (
