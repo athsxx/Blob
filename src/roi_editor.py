@@ -75,28 +75,28 @@ MAX_ZOOM = 8.0
 ZOOM_STEP = 1.2
 LABEL_MODES = ("clean", "numbers", "all")
 
-# High-contrast CAD overlay palette (legible on both dark anodized metal & bright glare)
-CANVAS_BG = QColor("#14161A")
-HALO_DARK = QColor(10, 14, 20, 225)
-ROI_IDLE_STROKE = QColor("#38BDF8")       # Crisp cyan-steel on dark metal
-ROI_HOVER_STROKE = QColor("#67E8F9")      # Bright cyan hover emphasis
-ROI_SEL_STROKE = QColor("#E85DB2")        # Bright Godrej magenta-purple selected
-ROI_SEL_FILL = QColor(232, 93, 178, 42)   # Translucent interior highlight
-ROI_GHOST_STROKE = QColor("#F472B6")      # Dashed placement preview
-PILL_IDLE_BG = QColor(17, 24, 39, 220)
-PILL_IDLE_TEXT = QColor("#F8FAFC")
-PILL_HOVER_BG = QColor(15, 23, 42, 235)   # Slate-cyan hover pill
-PILL_HOVER_BORDER = QColor("#67E8F9")
-PILL_HOVER_TEXT = QColor("#ECFEFF")
-PILL_SEL_BG = QColor(129, 0, 85, 240)     # Solid Godrej Purple pill
-PILL_SEL_BORDER = QColor("#F4A6D6")
+# Calm industrial CAD overlay palette (Option A: technical silver + muted Godrej Plum)
+CANVAS_BG = QColor("#181A1F")
+HALO_DARK = QColor(14, 16, 20, 215)
+ROI_IDLE_STROKE = QColor("#CBD5E1")       # Cool technical silver on dark metal
+ROI_HOVER_STROKE = QColor("#F8FAFC")      # Crisp white hover emphasis
+ROI_SEL_STROKE = QColor("#C86B9D")        # Muted Godrej Plum selected
+ROI_SEL_FILL = QColor(200, 107, 157, 26)  # Faint interior highlight
+ROI_GHOST_STROKE = QColor("#E2E8F0")      # Crisp ivory-white dashed placement reticle
+PILL_IDLE_BG = QColor(24, 26, 31, 215)
+PILL_IDLE_TEXT = QColor("#E2E8F0")
+PILL_HOVER_BG = QColor(30, 34, 42, 235)   # Neutral graphite hover pill
+PILL_HOVER_BORDER = QColor("#CBD5E1")
+PILL_HOVER_TEXT = QColor("#FFFFFF")
+PILL_SEL_BG = QColor(122, 31, 87, 238)    # Restrained Godrej Plum pill
+PILL_SEL_BORDER = QColor("#B884A3")
 PILL_SEL_TEXT = QColor("#FFFFFF")
-HUD_BG = QColor(15, 23, 42, 236)
-HUD_BORDER = QColor("#E85DB2")
-HUD_TEXT = QColor("#F8FAFC")
-LEADER_LINE_COLOR = QColor(148, 163, 184, 195)
-LEADER_SEL_COLOR = QColor(244, 166, 214, 225)
-LEADER_HOVER_COLOR = QColor(103, 232, 249, 215)
+HUD_BG = QColor(24, 26, 31, 232)
+HUD_BORDER = QColor("#434752")
+HUD_TEXT = QColor("#ECEEF2")
+LEADER_LINE_COLOR = QColor(148, 163, 184, 155)
+LEADER_SEL_COLOR = QColor(212, 157, 190, 210)
+LEADER_HOVER_COLOR = QColor(203, 213, 225, 200)
 
 
 def grab_setup_snapshot(usb_index: int, config_dir: str, process_events=None):
@@ -990,7 +990,7 @@ class RoiCanvas(QWidget):
 
             pen = QPen(ROI_GHOST_STROKE, 1.6, Qt.PenStyle.DashLine)
             p.setPen(pen)
-            p.setBrush(QBrush(QColor(244, 114, 182, 22)))
+            p.setBrush(QBrush(QColor(226, 232, 240, 18)))
             p.drawEllipse(center, rx, ry)
 
             # Thin precision crosshair with open center gap so exact hole center stays unobstructed
@@ -1515,7 +1515,7 @@ class RoiEditorDialog(QDialog):
         fl = QHBoxLayout(footer)
         fl.setContentsMargins(16, 10, 16, 10)
         fl.setSpacing(10)
-        legend = QLabel("Cyan: idle ROI   ·   Purple: selected ROI (with 4 resize markers)   ·   Dashed: placing")
+        legend = QLabel("Silver: idle ROI   ·   Plum: selected ROI (with 4 resize markers)   ·   Dashed: placing")
         legend.setObjectName("pageMeta")
         fl.addWidget(legend, stretch=1)
 

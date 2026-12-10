@@ -490,7 +490,7 @@ class CameraWorkerTrackingAndBannerTests(unittest.TestCase):
                 })
                 banner_text, banner_color = worker._build_overlay_banner()
                 self.assertEqual(banner_text, "INSERT: A1 | LOOK: A2, A3")
-                self.assertEqual(banner_color, (255, 200, 0))
+                self.assertEqual(banner_color, (196, 152, 82))
 
                 # Input-only and output-only remain clean
                 worker._handle_command({"action": "set_highlights", "input_holes": ["A1"], "output_holes": []})
@@ -509,7 +509,7 @@ class CameraWorkerTrackingAndBannerTests(unittest.TestCase):
                 )
                 pill_text, pill_color = worker._build_tracking_pill()
                 self.assertEqual(pill_text, "TRK +8,-3px +0.9deg")
-                self.assertEqual(pill_color, (95, 235, 80))
+                self.assertEqual(pill_color, (128, 194, 118))
 
                 worker._last_tracking_state = TrackingState(enabled=True, state="locked")
                 self.assertEqual(worker._build_tracking_pill()[0], "TRK LOCKED")

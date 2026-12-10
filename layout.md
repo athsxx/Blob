@@ -8,38 +8,33 @@
 ## 1. Visual Design System (Locked from Screen 01 v4)
 
 ### Core Principles
-- **Native Enterprise Desktop Feel:** Modeled on matte `.NET / WPF / WinUI 3` and precision metrology software (Visual Studio, Zeiss Calypso, Keyence CV-X). Flat edge-to-edge panes separated by crisp `1px` hairline splitters—no floating web/SaaS cards, no decorative gradients, no neon glows, no emojis.
+- **Native Enterprise Desktop Feel (90 / 8 / 2 Minimalist Metrology Rule):** Modeled on Leica / Zeiss Calypso / Braun / WinUI 3 precision instruments. **90%** calm warm-stone (Light) or matte-graphite (Dark) neutrals with `1px` hairlines, **8%** monochrome typography/secondary controls/neutral selections, and **2%** muted purposeful signal accents (no pastel card washes, no `qlineargradient` pills, no multi-colored rainbow toolbars, no emojis).
 - **Seamless & Guided:** Every pre-inspection page shares the exact same persistent shell (`Titlebar` + `Linear Step Bar` + `Edge-to-Edge Split Workspace` + `Native Status Bar`) with one anchored bottom wizard footer and a single clear primary action.
-- **Official Brand Asset:** [assets/godrej-logo.svg](assets/godrej-logo.svg) rendered inline via `QSvgWidget` at `20px` height (`#810055` in Light Mode, `#E6E8EC` in Dark Mode).
-- **Godrej Purple Selection Accent:** Active selections (such as the selected mode option on Page 0), active step underline, and primary CTA buttons use restrained **Godrej Purple** (`#810055` Light / `#9A2E72`–`#B3488C` Dark). Selected choice rows subtly magnify (`scale(1.022)` / subtle elevation lift, respecting `prefers-reduced-motion`).
-- **Typography & Geometry:** System desktop sans (`Segoe UI Variable` / `Segoe UI` / `-apple-system`, `13px` base), tabular monospace (`Cascadia Mono` / `Consolas`) for Prod Orders, Op Nos., counts, FPS, and clocks. Control radius `4px`, splitter strokes `1px`, 100% monochrome vector SVG icons.
+- **Official Brand Asset:** [assets/godrej-logo.svg](assets/godrej-logo.svg) rendered inline via `QSvgWidget` at `22px` height (`#7A1F57` in Light Mode, `#ECEEF2` in Dark Mode).
+- **Restrained Godrej Plum Accent:** **Only ONE primary CTA per screen** (`Continue`, `Start live inspection`, `Save ROIs`, `Start` / `Resume`), the active step underline, the active step left hairline, and the selected ROI ring (`#C86B9D`) use muted **Godrej Plum** (`#7A1F57` Light / `#9D4478` Dark). All secondary buttons and list/table selections stay strictly neutral monochrome.
+- **Typography & Geometry:** System desktop sans (`Segoe UI` / `-apple-system`, `13px` base), tabular monospace (`Cascadia Mono` / `Consolas`) for Prod Orders, Op Nos., counts, FPS, and clocks. Control radius `4px`, splitter strokes `1px`, 100% monochrome vector SVG icons.
 - **Runtime Stack:** Python + **PyQt6** (QSS Light/Dark ThemeManager + `QSvgWidget`/`QPainter`), compiled into a standalone Windows `.exe` (`PyInstaller --onedir` + Inno Setup) with `mp.freeze_support()` and in-process return-to-start (replacing `os.execv`).
 
-### Color Tokens (Light & Dark Mode)
+### Color Tokens (Option A — 16-Token Light & Dark System)
 
-| Semantic Token | Light Mode (WinUI / Neutral Steel) | Dark Mode (Control Room Graphite) | Usage |
-|---|---|---|---|
-| `--app-main` | `#FFFFFF` | `#1E1E1E` | Primary workspace pane |
-| `--app-pane` | `#F4F5F7` | `#252526` | Secondary / engineering / side pane |
-| `--app-chrome` | `#ECEEF2` | `#181818` | Native Titlebar & Bottom Status Bar |
-| `--app-stepper` | `#F7F8FA` | `#202022` | Linear 4-step workflow bar |
-| `--app-footer` | `#F9FAFB` | `#202022` | Anchored wizard bottom action bar |
-| `--app-border` | `#D4D8DF` | `#333337` | Edge-to-edge `1px` splitters & frames |
-| `--app-border-subtle` | `#E6E9EE` | `#2B2B2F` | Internal row dividers & CAD centerlines |
-| `--app-control-border` | `#BDC3CE` | `#45454B` | Inputs, combos, secondary buttons |
-| `--app-ink` | `#1A1D23` | `#E6E8EC` | Primary headings & body text |
-| `--app-ink-secondary` | `#525866` | `#9DA3AE` | Subtitles, labels, descriptions |
-| `--app-ink-muted` | `#737A88` | `#767C87` | Inactive steps, disabled text |
-| `--app-brand-logo` | `#810055` | `#E6E8EC` | Official Godrej SVG logo fill |
-| `--app-accent` | `#810055` | `#9A2E72` | Primary button (`Continue`), active step underline |
-| `--app-accent-hover` | `#690045` | `#AC3A82` | Primary button hover |
-| `--app-row-selected` | `#FAF3F7` | `#2B1F27` | Selected option row tint (magnified `1.022×`) |
-| `--app-row-selected-border` | `#810055` | `#B3488C` | Selected option border, radio dot & title |
-| `--app-pass` | `#157347` | `#3FB950` | Pass verdict, mapped camera dot, ready state |
-| `--app-warn` | `#A15C07` | `#D29922` | Unassigned camera, InfoBar icon, burr warn |
-| `--app-fail` | `#B91C1C` | `#F85149` | Fail verdict, missing required field highlight |
-| `--app-laser-input` | `#0078D4` | `#4CC2FF` | Live camera tile: active laser insertion face |
-| `--app-laser-output` | `#C2820A` | `#E3B341` | Live camera tile: expected light-out face |
+| # | Token | Light Mode (Warm Stone) | Dark Mode (Matte Graphite) | Usage |
+|---|---|---|---|---|
+| 1 | `bg_base` (`main`) | `#FAFAF9` | `#16171A` | Primary workspace pane, inputs, cards, active cells |
+| 2 | `bg_subtle` (`pane`) | `#F2F2EF` | `#1D1F23` | Side panes, step bar, footer, table headers, row hover |
+| 3 | `bg_chrome` (`chrome`) | `#EAEAE6` | `#121316` | Native Titlebar, Bottom Status Bar, disabled buttons |
+| 4 | `bg_stage` (`camera_bg`) | `#181A1F` | `#121418` | Optical camera stage & ROI canvas backdrop |
+| 5 | `border` | `#DCDCD7` | `#2C2F36` | Edge-to-edge `1px` splitters, cards, inputs, secondary buttons |
+| 6 | `border_strong` | `#B8B8B0` | `#434752` | Control hover/focus hairlines, active monochrome switches |
+| 7 | `text_primary` (`ink`) | `#18181B` | `#ECEEF2` | Primary headings, body text, Dark logo |
+| 8 | `text_secondary` | `#52525B` | `#9CA3AF` | Subtitles, labels, secondary buttons, clock |
+| 9 | `text_muted` | `#8A8A93` | `#636975` | Inactive steps, placeholders, disabled text |
+| 10 | `surface_selected` | `#ECECE8` | `#25282E` | Selected radio rows, table/list selection, active step row |
+| 11 | `accent` | `#7A1F57` | `#9D4478` | Single primary CTA per screen, active step underline, Light logo |
+| 12 | `accent_hover` | `#631746` | `#AF558A` | Primary CTA hover |
+| 13 | `signal_pass` | `#2E6F4E` | `#4EA879` | Muted sage — `PASS` checks/text, laser OK, mapped dot |
+| 14 | `signal_warn` | `#9A6B26` | `#C79A4B` | Muted ochre — `Output` dot/hairline, incomplete ROI warning |
+| 15 | `signal_fail` | `#A63A3A` | `#C86464` | Muted crimson — `FAIL` text, stray dot, missing-field hairline |
+| 16 | `signal_info` | `#2F6690` | `#6BA3CC` | Muted steel — `Insert` dot/hairline |
 
 ---
 
@@ -210,3 +205,4 @@ Because the app is being compiled into a standalone desktop `.exe` (where operat
 - **2026-12-07:** Implemented full PyQt6 Light/Dark enterprise desktop UI across `src/ui_theme.py`, `src/dashboard.py`, `src/roi_editor.py`, `src/camera_worker.py`, `src/camera_setup_ui.py`, `src/rule_editor_ui.py`, `src/manifold_setup_ui.py`, `src/session_overlay.py`, and `src/main.py` (`mp.freeze_support()`, `InspectionSummaryDialog`, `Grid 3×2 | Focus Active`, bounded ROI dragging, live ghost placement preview, high-contrast dual-stroke ROIs + clamped label pills). Verified 45/45 tests passing (`tests/test_ui_revamp_e2e.py` + all legacy regression tests) and pushed to new branch `feat/ui-revamp-v2`.
 - **2026-12-08:** Eliminated camera dashboard whitespace by scoping `#cameraGridFrame` QSS, switching equal camera grid to cut-to-cut **`Grid 2×3`** + landscape-preserving **`Focus Active`** on a dark `#14161A`/`#0E1014` viewport stage, upgrading all manifold ROI/banner overlays and camera tile chrome to resolution-scaled crisp white text (with zero change to ROI pixel alignment), and fixing HiDPI `QSvgRenderer` icon clipping in `src/ui_theme.py`.
 - **2026-12-08:** Delivered 3 major upgrades via multi-agent engineering + independent QA review: (1) **ROI Editor de-cluttering** (`Clean | # IDs | All` collision-avoiding labels with leader lines, placement lightbox, cursor-centric `1×–8×` zoom/pan, hold-`H` raw peek, smallest-area hit test, `#1..#N` bidirectional list sync, atomic `ref_cam{0..5}.png` save); (2) **Laser-immune rigid manifold offset tracking** (`src/manifold_tracker.py` + `src/camera_worker.py`: 2 Hz Red-channel CLAHE + ORB+RANSAC + 6-anchor NCC fallback, laser/hand freeze & `±60px/±6°` clamps, `<0.05ms` zero-copy `RoiPatchSpec` shift, combined `INSERT | LOOK` banner); (3) **Adaptive Focus Mode & Live Stage** (`1×1 / 2:1 / 2×2` layouts for 1–4 active faces, toggleable Idle Rail / `28px` Stray-Laser Health Bar, dedicated `24px` tile headers, `KeepAspectRatio` zero-distortion rendering, double-click Solo Pin + `Esc`, live `LASER OK` / `STRAY` borders, and stage tracking controls).
+- **2026-12-10:** Simplified the entire visual color system to **Option A (16-Token 90 / 8 / 2 Minimalist Metrology Palette: Warm Stone Paper / Matte Graphite + Restrained Godrej Plum `#7A1F57` / `#9D4478`)** across `src/ui_theme.py`, `src/dashboard.py`, `src/roi_editor.py`, `src/camera_worker.py`, `src/camera_setup_ui.py`, and `src/main.py` — removing 90+ redundant hexes, `qlineargradient` badges, rainbow split borders, neon cyan/pink ROI colors, and pastel row/card washes with zero functional changes.

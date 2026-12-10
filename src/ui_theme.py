@@ -19,101 +19,104 @@ from PyQt6.QtSvg import QSvgRenderer
 from PyQt6.QtSvgWidgets import QSvgWidget
 
 
-LIGHT_TOKENS: Dict[str, str] = {
-    "main": "#FFFFFF",
-    "pane": "#F4F5F7",
-    "chrome": "#ECEEF2",
-    "stepper": "#F7F8FA",
-    "footer": "#F9FAFB",
-    "row_hover": "#F7F8FA",
-    "row_selected": "#FAF3F7",
-    "row_selected_border": "#810055",
-    "control_bg": "#FFFFFF",
-    "control_hover": "#EFF2F6",
-    "border": "#D4D8DF",
-    "border_subtle": "#E6E9EE",
-    "control_border": "#BDC3CE",
-    "ink": "#1A1D23",
-    "ink_secondary": "#525866",
-    "ink_muted": "#737A88",
-    "brand_logo": "#810055",
-    "accent": "#810055",
-    "accent_hover": "#690045",
-    "accent_fg": "#FFFFFF",
-    "pass": "#157347",
-    "pass_bg": "#E9F5EE",
-    "pass_border": "#A3D4B8",
-    "warn": "#A15C07",
-    "warn_bg": "#FCF6EA",
-    "warn_border": "#E3C184",
-    "warn_ink": "#6D3D04",
-    "fail": "#B91C1C",
-    "fail_bg": "#FDF2F2",
-    "fail_border": "#E6B0B0",
-    "laser_input": "#0078D4",
-    "laser_input_bg": "#EEF6FC",
-    "laser_output": "#C2820A",
-    "laser_output_bg": "#FDF6E7",
-    "cad_top": "#FFFFFF",
-    "cad_left": "#EAECEF",
-    "cad_right": "#DFE3EA",
-    "cad_stroke": "#687080",
-    "cad_hidden": "#9AA2B0",
-    "cad_bore": "#CDD3DD",
-    "cad_ray": "#8E97A6",
-    "cad_node_bg": "#FFFFFF",
-    "cad_node_warn_bg": "#FCF6EA",
-    "camera_bg": "#14161A",
-    "overlay_scrim": "rgba(20, 24, 31, 130)",
-}
+# Option A — 90 / 8 / 2 Minimalist Metrology Palette (16 Core Tokens)
+# Warm Stone Paper (Light) & Matte Graphite (Dark) + Restrained Godrej Plum
+def _expand_palette(core: Dict[str, str], *, brand_logo: str, scrim: str) -> Dict[str, str]:
+    """Map the 16 canonical tokens to both canonical and legacy alias keys."""
+    return {
+        # 16 canonical tokens
+        **core,
+        # Semantic & legacy aliases (zero KeyErrors across existing callers)
+        "main": core["bg_base"],
+        "pane": core["bg_subtle"],
+        "chrome": core["bg_chrome"],
+        "stepper": core["bg_subtle"],
+        "footer": core["bg_subtle"],
+        "row_hover": core["bg_subtle"],
+        "row_selected": core["surface_selected"],
+        "row_selected_border": core["accent"],
+        "control_bg": core["bg_base"],
+        "control_hover": core["bg_subtle"],
+        "border_subtle": core["border"],
+        "control_border": core["border"],
+        "ink": core["text_primary"],
+        "ink_secondary": core["text_secondary"],
+        "ink_muted": core["text_muted"],
+        "brand_logo": brand_logo,
+        "accent_fg": "#FFFFFF",
+        "pass": core["signal_pass"],
+        "pass_bg": core["bg_subtle"],
+        "pass_border": core["border"],
+        "warn": core["signal_warn"],
+        "warn_bg": core["bg_subtle"],
+        "warn_border": core["border"],
+        "warn_ink": core["text_primary"],
+        "fail": core["signal_fail"],
+        "fail_bg": core["bg_subtle"],
+        "fail_border": core["border"],
+        "laser_input": core["signal_info"],
+        "laser_input_bg": core["bg_subtle"],
+        "laser_output": core["signal_warn"],
+        "laser_output_bg": core["bg_subtle"],
+        "cad_top": core["bg_base"],
+        "cad_left": core["bg_subtle"],
+        "cad_right": core["bg_chrome"],
+        "cad_stroke": core["text_secondary"],
+        "cad_hidden": core["text_muted"],
+        "cad_bore": core["border"],
+        "cad_ray": core["text_muted"],
+        "cad_node_bg": core["bg_base"],
+        "cad_node_warn_bg": core["bg_base"],
+        "camera_bg": core["bg_stage"],
+        "overlay_scrim": scrim,
+    }
 
-DARK_TOKENS: Dict[str, str] = {
-    "main": "#1E1E1E",
-    "pane": "#252526",
-    "chrome": "#181818",
-    "stepper": "#202022",
-    "footer": "#202022",
-    "row_hover": "#252628",
-    "row_selected": "#2B1F27",
-    "row_selected_border": "#B3488C",
-    "control_bg": "#252526",
-    "control_hover": "#2D2E32",
-    "border": "#333337",
-    "border_subtle": "#2B2B2F",
-    "control_border": "#45454B",
-    "ink": "#E6E8EC",
-    "ink_secondary": "#9DA3AE",
-    "ink_muted": "#767C87",
-    "brand_logo": "#E6E8EC",
-    "accent": "#9A2E72",
-    "accent_hover": "#AC3A82",
-    "accent_fg": "#FFFFFF",
-    "pass": "#3FB950",
-    "pass_bg": "#1B2E22",
-    "pass_border": "#2E5A3D",
-    "warn": "#D29922",
-    "warn_bg": "#282216",
-    "warn_border": "#5C471E",
-    "warn_ink": "#F2DFB8",
-    "fail": "#F85149",
-    "fail_bg": "#331D1E",
-    "fail_border": "#6B2D30",
-    "laser_input": "#4CC2FF",
-    "laser_input_bg": "#1A2834",
-    "laser_output": "#E3B341",
-    "laser_output_bg": "#2D2516",
-    "cad_top": "#2D2F34",
-    "cad_left": "#23252A",
-    "cad_right": "#1C1E22",
-    "cad_stroke": "#7C8492",
-    "cad_hidden": "#4E5460",
-    "cad_bore": "#363940",
-    "cad_ray": "#5F6673",
-    "cad_node_bg": "#1E1E1E",
-    "cad_node_warn_bg": "#2B2315",
-    "camera_bg": "#121417",
-    "overlay_scrim": "rgba(10, 12, 16, 170)",
-}
+
+LIGHT_TOKENS: Dict[str, str] = _expand_palette(
+    {
+        "bg_base": "#FAFAF9",
+        "bg_subtle": "#F2F2EF",
+        "bg_chrome": "#EAEAE6",
+        "bg_stage": "#181A1F",
+        "border": "#DCDCD7",
+        "border_strong": "#B8B8B0",
+        "text_primary": "#18181B",
+        "text_secondary": "#52525B",
+        "text_muted": "#8A8A93",
+        "surface_selected": "#ECECE8",
+        "accent": "#7A1F57",
+        "accent_hover": "#631746",
+        "signal_pass": "#2E6F4E",
+        "signal_warn": "#9A6B26",
+        "signal_fail": "#A63A3A",
+        "signal_info": "#2F6690",
+    },
+    brand_logo="#7A1F57",
+    scrim="rgba(24, 26, 31, 115)",
+)
+
+DARK_TOKENS: Dict[str, str] = _expand_palette(
+    {
+        "bg_base": "#16171A",
+        "bg_subtle": "#1D1F23",
+        "bg_chrome": "#121316",
+        "bg_stage": "#121418",
+        "border": "#2C2F36",
+        "border_strong": "#434752",
+        "text_primary": "#ECEEF2",
+        "text_secondary": "#9CA3AF",
+        "text_muted": "#636975",
+        "surface_selected": "#25282E",
+        "accent": "#9D4478",
+        "accent_hover": "#AF558A",
+        "signal_pass": "#4EA879",
+        "signal_warn": "#C79A4B",
+        "signal_fail": "#C86464",
+        "signal_info": "#6BA3CC",
+    },
+    brand_logo="#ECEEF2",
+    scrim="rgba(10, 11, 14, 165)",
+)
 
 _CURRENT_THEME: str = "light"
 
@@ -224,8 +227,8 @@ QPushButton#segBtn:hover {{
     color: {c["ink"]};
 }}
 QPushButton#segBtn[active="true"] {{
-    background-color: {c["pane"]};
-    color: {c["ink"]};
+    background-color: {c["surface_selected"]};
+    color: {c["text_primary"]};
     font-weight: 600;
     border: 1px solid {c["border"]};
 }}
@@ -330,44 +333,46 @@ QLabel#metaErrorLabel {{
     font-weight: 600;
 }}
 
-/* ── Flat InfoBar ── */
+/* ── Flat InfoBar (Calm Neutral + Thin Signal Hairline) ── */
 QFrame#infoBar {{
-    background-color: {c["warn_bg"]};
-    border: 1px solid {c["warn_border"]};
+    background-color: {c["bg_subtle"]};
+    border: 1px solid {c["border"]};
+    border-left: 2px solid {c["signal_warn"]};
     border-radius: 4px;
 }}
 QLabel#infoBarText {{
-    color: {c["warn_ink"]};
+    color: {c["text_primary"]};
     font-size: 12.5px;
 }}
 
-/* ── Mode Radio Option Rows (Godrej Purple Selection + Visual Lift) ── */
+/* ── Mode Radio Option Rows (Neutral Selected Surface + Subtle Left Accent) ── */
 QFrame#radioOptionRow {{
-    background-color: {c["main"]};
+    background-color: {c["bg_base"]};
     border: 1px solid {c["border"]};
     border-radius: 4px;
 }}
 QFrame#radioOptionRow:hover {{
-    background-color: {c["row_hover"]};
-    border-color: {c["control_border"]};
+    background-color: {c["bg_subtle"]};
+    border-color: {c["border_strong"]};
 }}
 QFrame#radioOptionRow[selected="true"] {{
-    background-color: {c["row_selected"]};
-    border: 2px solid {c["row_selected_border"]};
+    background-color: {c["surface_selected"]};
+    border: 1.5px solid {c["border_strong"]};
+    border-left: 3px solid {c["accent"]};
     border-radius: 4px;
 }}
 QLabel#radioTitle {{
-    color: {c["ink"]};
+    color: {c["text_primary"]};
     font-size: 13.5px;
     font-weight: 600;
 }}
 QLabel#radioTitle[selected="true"] {{
-    color: {c["row_selected_border"]};
+    color: {c["text_primary"]};
     font-size: 14.5px;
     font-weight: 700;
 }}
 QLabel#radioDesc {{
-    color: {c["ink_secondary"]};
+    color: {c["text_secondary"]};
     font-size: 12.5px;
 }}
 
@@ -404,13 +409,13 @@ QPushButton {{
     min-height: 20px;
 }}
 QPushButton:hover {{
-    background-color: {c["control_hover"]};
-    border-color: {c["ink_secondary"]};
+    background-color: {c["bg_subtle"]};
+    border-color: {c["border_strong"]};
 }}
 QPushButton:disabled {{
-    color: {c["ink_muted"]};
-    background-color: {c["pane"]};
-    border-color: {c["border_subtle"]};
+    color: {c["text_muted"]};
+    background-color: {c["bg_chrome"]};
+    border-color: {c["border"]};
 }}
 QPushButton#pagePrimary, QPushButton#modeActionSeq {{
     background-color: {c["accent"]};
@@ -427,27 +432,27 @@ QPushButton#pagePrimary:hover, QPushButton#modeActionSeq:hover {{
     border-color: {c["accent_hover"]};
 }}
 QPushButton#pagePrimary:disabled {{
-    background-color: {c["pane"]};
-    color: {c["ink_muted"]};
+    background-color: {c["bg_chrome"]};
+    color: {c["text_muted"]};
     border-color: {c["border"]};
 }}
 QPushButton#pageSecondary, QPushButton#modeActionManual, QPushButton#btnSetup, QPushButton#btnOverride {{
-    background-color: {c["control_bg"]};
-    color: {c["ink"]};
+    background-color: {c["bg_base"]};
+    color: {c["text_primary"]};
     font-weight: 500;
     font-size: 12.5px;
     padding: 6px 14px;
-    border: 1px solid {c["control_border"]};
+    border: 1px solid {c["border"]};
     border-radius: 4px;
     min-height: 20px;
 }}
 QPushButton#pageSecondary:hover, QPushButton#btnSetup:hover, QPushButton#btnOverride:hover {{
-    background-color: {c["control_hover"]};
-    border-color: {c["accent"]};
+    background-color: {c["bg_subtle"]};
+    border-color: {c["border_strong"]};
 }}
 QPushButton#pageGhost {{
     background-color: transparent;
-    color: {c["ink_secondary"]};
+    color: {c["text_secondary"]};
     font-weight: 500;
     font-size: 12.5px;
     padding: 6px 12px;
@@ -455,72 +460,18 @@ QPushButton#pageGhost {{
     border-radius: 4px;
 }}
 QPushButton#pageGhost:hover {{
-    background-color: {c["control_hover"]};
-    color: {c["ink"]};
+    background-color: {c["bg_subtle"]};
+    color: {c["text_primary"]};
     border-color: {c["border"]};
 }}
 
-/* ── Live Command Toolbar & Transport Controls ── */
+/* ── Live Command Toolbar & Transport Controls (Sole Primary Accent + Monochrome) ── */
 QFrame#controlBar {{
-    background-color: {c["stepper"]};
+    background-color: {c["bg_subtle"]};
     border: none;
     border-bottom: 1px solid {c["border"]};
 }}
-QPushButton#btnStart {{
-    background-color: {c["pass"]};
-    color: #FFFFFF;
-    font-weight: 600;
-    font-size: 12px;
-    padding: 5px 14px;
-    border: 1px solid {c["pass"]};
-    border-radius: 4px;
-    min-height: 22px;
-}}
-QPushButton#btnStart:hover {{
-    background-color: #115E3A;
-}}
-QPushButton#btnStart:disabled {{
-    background-color: {c["pane"]};
-    color: {c["ink_muted"]};
-    border-color: {c["border"]};
-}}
-QPushButton#btnStop {{
-    background-color: {c["fail"]};
-    color: #FFFFFF;
-    font-weight: 600;
-    font-size: 12px;
-    padding: 5px 14px;
-    border: 1px solid {c["fail"]};
-    border-radius: 4px;
-    min-height: 22px;
-}}
-QPushButton#btnStop:hover {{
-    background-color: #991B1B;
-}}
-QPushButton#btnStop:disabled {{
-    background-color: {c["pane"]};
-    color: {c["ink_muted"]};
-    border-color: {c["border"]};
-}}
-QPushButton#btnPause {{
-    background-color: {c["control_bg"]};
-    color: {c["warn"]};
-    font-weight: 600;
-    font-size: 12px;
-    padding: 5px 14px;
-    border: 1px solid {c["warn_border"]};
-    border-radius: 4px;
-    min-height: 22px;
-}}
-QPushButton#btnPause:hover {{
-    background-color: {c["warn_bg"]};
-}}
-QPushButton#btnPause:disabled {{
-    background-color: {c["pane"]};
-    color: {c["ink_muted"]};
-    border-color: {c["border"]};
-}}
-QPushButton#btnResume {{
+QPushButton#btnStart, QPushButton#btnResume {{
     background-color: {c["accent"]};
     color: {c["accent_fg"]};
     font-weight: 600;
@@ -530,13 +481,79 @@ QPushButton#btnResume {{
     border-radius: 4px;
     min-height: 22px;
 }}
-QPushButton#btnResume:hover {{
+QPushButton#btnStart:hover, QPushButton#btnResume:hover {{
     background-color: {c["accent_hover"]};
+    border-color: {c["accent_hover"]};
 }}
-QPushButton#btnResume:disabled {{
-    background-color: {c["pane"]};
-    color: {c["ink_muted"]};
+QPushButton#btnStart:disabled, QPushButton#btnResume:disabled {{
+    background-color: {c["bg_chrome"]};
+    color: {c["text_muted"]};
     border-color: {c["border"]};
+}}
+QPushButton#btnStop {{
+    background-color: {c["bg_base"]};
+    color: {c["signal_fail"]};
+    font-weight: 600;
+    font-size: 12px;
+    padding: 5px 14px;
+    border: 1px solid {c["border"]};
+    border-radius: 4px;
+    min-height: 22px;
+}}
+QPushButton#btnStop:hover {{
+    background-color: {c["bg_subtle"]};
+    border-color: {c["signal_fail"]};
+}}
+QPushButton#btnStop:disabled {{
+    background-color: {c["bg_chrome"]};
+    color: {c["text_muted"]};
+    border-color: {c["border"]};
+}}
+QPushButton#btnPause {{
+    background-color: {c["bg_base"]};
+    color: {c["text_secondary"]};
+    font-weight: 600;
+    font-size: 12px;
+    padding: 5px 14px;
+    border: 1px solid {c["border"]};
+    border-radius: 4px;
+    min-height: 22px;
+}}
+QPushButton#btnPause:hover {{
+    background-color: {c["bg_subtle"]};
+    color: {c["text_primary"]};
+    border-color: {c["border_strong"]};
+}}
+QPushButton#btnPause:disabled {{
+    background-color: {c["bg_chrome"]};
+    color: {c["text_muted"]};
+    border-color: {c["border"]};
+}}
+QPushButton#btnManualPass {{
+    background-color: {c["signal_pass"]};
+    color: #FFFFFF;
+    font-weight: 600;
+    font-size: 12px;
+    padding: 5px 14px;
+    border: 1px solid {c["signal_pass"]};
+    border-radius: 4px;
+    min-height: 22px;
+}}
+QPushButton#btnManualPass:hover {{
+    border-color: {c["border_strong"]};
+}}
+QPushButton#btnManualFail {{
+    background-color: {c["bg_base"]};
+    color: {c["signal_fail"]};
+    font-weight: 600;
+    font-size: 12px;
+    padding: 5px 14px;
+    border: 1px solid {c["signal_fail"]};
+    border-radius: 4px;
+    min-height: 22px;
+}}
+QPushButton#btnManualFail:hover {{
+    background-color: {c["bg_subtle"]};
 }}
 
 /* ── Live 3-Column Panels ── */
@@ -568,15 +585,15 @@ QFrame#cameraGridFrame {{
     border: none;
 }}
 QLabel#cameraLegend {{
-    color: #E6E8EC;
+    color: #D1D5DB;
     font-size: 11.5px;
     font-weight: 500;
     background: transparent;
 }}
 QPushButton#stageBtn {{
-    background-color: #1F232B;
+    background-color: #22252C;
     color: #D1D5DB;
-    border: 1px solid #333945;
+    border: 1px solid #343944;
     border-radius: 3px;
     padding: 2px 8px;
     font-size: 11px;
@@ -584,37 +601,42 @@ QPushButton#stageBtn {{
     min-height: 18px;
 }}
 QPushButton#stageBtn:hover {{
-    background-color: #2A303C;
-    color: #FFFFFF;
-    border-color: #4B5563;
+    background-color: #2B303A;
+    color: #ECEEF2;
+    border-color: #434752;
+}}
+QPushButton#stageBtn:disabled {{
+    background-color: #181A1F;
+    color: #636975;
+    border-color: #262A32;
 }}
 QPushButton#stageBtn[active="true"] {{
-    background-color: #173524;
-    color: #4ADE80;
-    border: 1px solid #22C55E;
+    background-color: #2B303A;
+    color: #ECEEF2;
+    border: 1px solid #434752;
 }}
 QPushButton#stageBtn[active="true"]:hover {{
-    background-color: #1D432E;
+    background-color: #323844;
 }}
 QPushButton#stageBtn[railActive="true"] {{
-    background-color: #1E2A3A;
-    color: #7DD3FC;
-    border: 1px solid #38BDF8;
+    background-color: #2B303A;
+    color: #ECEEF2;
+    border: 1px solid #434752;
 }}
 QFrame#soloBanner {{
-    background-color: #1E1B29;
-    border: 1px solid #810055;
+    background-color: #22252C;
+    border: 1px solid #9D4478;
     border-radius: 3px;
 }}
 QLabel#soloBannerText {{
-    color: #F3F4F6;
+    color: #ECEEF2;
     font-size: 11.5px;
     font-weight: 600;
     background: transparent;
 }}
 QFrame#idlePillBar {{
-    background-color: #1A1D24;
-    border: 1px solid #2A2F3A;
+    background-color: #191C22;
+    border: 1px solid #2A2E37;
     border-radius: 3px;
 }}
 QLabel#idlePillTitle {{
@@ -625,7 +647,7 @@ QLabel#idlePillTitle {{
 }}
 QPushButton#idleHealthPill {{
     background-color: #232730;
-    color: #D1D5DB;
+    color: #CBD5E1;
     border: 1px solid #363C49;
     border-radius: 3px;
     padding: 1px 8px;
@@ -635,62 +657,59 @@ QPushButton#idleHealthPill {{
     min-height: 18px;
 }}
 QPushButton#idleHealthPill:hover {{
-    background-color: #2E3442;
-    color: #FFFFFF;
-    border-color: #6B7280;
+    background-color: #2D323E;
+    color: #ECEEF2;
+    border-color: #4B5563;
 }}
 QPushButton#idleHealthPill[laserDetected="true"] {{
-    background-color: #143624;
-    color: #4ADE80;
-    border: 1px solid #22C55E;
+    background-color: #1D3127;
+    color: #4EA879;
+    border: 1px solid #4EA879;
 }}
 QPushButton#idleHealthPill[strayLaser="true"] {{
-    background-color: #4A1818;
-    color: #FCA5A5;
-    border: 1px solid #EF4444;
+    background-color: #351F21;
+    color: #C86464;
+    border: 1px solid #C86464;
 }}
 QFrame#cameraCell {{
-    background-color: #0E1014;
-    border: 1px solid #2C3038;
+    background-color: #121418;
+    border: 1px solid #2A2E37;
     border-radius: 3px;
 }}
 QFrame#cameraCell[stepRole="input"] {{
-    border: 2px solid #38BDF8;
+    border: 1.5px solid #5A8FB8;
 }}
 QFrame#cameraCell[stepRole="output"] {{
-    border: 2px solid #F59E0B;
+    border: 1.5px solid #B88B42;
 }}
 QFrame#cameraCell[stepRole="both"] {{
-    border-top: 2px solid #38BDF8;
-    border-left: 2px solid #38BDF8;
-    border-right: 2px solid #F59E0B;
-    border-bottom: 2px solid #F59E0B;
+    border: 1.5px solid #5A8FB8;
 }}
 QFrame#cameraCell[laserDetected="true"] {{
-    border: 2px solid #22C55E;
+    border: 1.5px solid #4EA879;
 }}
 QFrame#cameraCell[strayLaser="true"] {{
-    border: 2px solid #EF4444;
+    border: 1.5px solid #C86464;
 }}
 QFrame#cameraTileHeader {{
-    background-color: #161920;
+    background-color: #1B1E24;
     border: none;
-    border-bottom: 1px solid #262A34;
+    border-bottom: 1px solid #262A32;
 }}
 QLabel#tileFaceLabel {{
-    color: #FFFFFF;
+    color: #ECEEF2;
     font-size: 10.5px;
     font-weight: 600;
     background: transparent;
 }}
 QLabel#tileTargetLabel {{
-    color: #D1D5DB;
+    color: #CBD5E1;
     font-size: 10.5px;
     font-weight: 500;
     background: transparent;
 }}
 QLabel#tileFpsLabel {{
-    color: #E6E8EC;
+    color: #9CA3AF;
     font-family: 'Cascadia Mono', 'Consolas', 'Menlo', monospace;
     font-size: 10px;
     font-weight: 600;
@@ -710,49 +729,49 @@ QLabel#tileTrackBadge {{
     border-radius: 2px;
 }}
 QFrame#insertCard {{
-    background-color: {c["laser_input_bg"]};
+    background-color: {c["bg_subtle"]};
     border: 1px solid {c["border"]};
-    border-left: 3px solid {c["laser_input"]};
+    border-left: 2px solid {c["signal_info"]};
     border-radius: 4px;
 }}
 QFrame#expectCard {{
-    background-color: {c["pane"]};
+    background-color: {c["bg_subtle"]};
     border: 1px solid {c["border"]};
-    border-left: 3px solid {c["laser_output"]};
+    border-left: 2px solid {c["signal_warn"]};
     border-radius: 4px;
 }}
 
 /* ── Inputs, Combos, Tables, Progress Bars ── */
 QLineEdit, QTextEdit, QSpinBox, QDoubleSpinBox {{
-    background-color: {c["control_bg"]};
-    color: {c["ink"]};
-    border: 1px solid {c["control_border"]};
+    background-color: {c["bg_base"]};
+    color: {c["text_primary"]};
+    border: 1px solid {c["border"]};
     border-radius: 4px;
     padding: 5px 9px;
     selection-background-color: {c["accent"]};
     selection-color: #FFFFFF;
 }}
 QLineEdit:focus, QTextEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {{
-    border: 1.5px solid {c["accent"]};
+    border: 1.5px solid {c["border_strong"]};
 }}
 QLineEdit[missing="true"] {{
-    border: 1.5px solid {c["fail"]};
-    background-color: {c["fail_bg"]};
+    border: 1.5px solid {c["signal_fail"]};
+    background-color: {c["bg_base"]};
 }}
 QComboBox, QComboBox#pageCombo {{
-    background-color: {c["control_bg"]};
-    color: {c["ink"]};
-    border: 1px solid {c["control_border"]};
+    background-color: {c["bg_base"]};
+    color: {c["text_primary"]};
+    border: 1px solid {c["border"]};
     border-radius: 4px;
     padding: 5px 10px;
     font-size: 13px;
     min-height: 22px;
 }}
 QComboBox:hover, QComboBox#pageCombo:hover {{
-    border-color: {c["ink_secondary"]};
+    border-color: {c["border_strong"]};
 }}
 QComboBox:focus, QComboBox#pageCombo:focus {{
-    border: 1.5px solid {c["accent"]};
+    border: 1.5px solid {c["border_strong"]};
 }}
 QComboBox::drop-down {{
     border: none;
@@ -814,7 +833,7 @@ QProgressBar {{
     height: 20px;
 }}
 QProgressBar::chunk {{
-    background-color: {c["pass"]};
+    background-color: {c["text_secondary"]};
     border-radius: 2px;
 }}
 QScrollArea {{
@@ -857,15 +876,15 @@ def status_pill_qss(state: str, theme: Optional[str] = None) -> str:
     c = theme_tokens(theme)
     s = str(state or "stopped").lower()
     if s in ("running", "pass", "ready"):
-        bg, fg, brd = c["pass_bg"], c["pass"], c["pass_border"]
+        fg = c["signal_pass"]
     elif s in ("paused", "warn"):
-        bg, fg, brd = c["warn_bg"], c["warn"], c["warn_border"]
+        fg = c["signal_warn"]
     elif s == "fail":
-        bg, fg, brd = c["fail_bg"], c["fail"], c["fail_border"]
+        fg = c["signal_fail"]
     else:
-        bg, fg, brd = c["pane"], c["ink_secondary"], c["border"]
+        fg = c["text_secondary"]
     return (
-        f"background-color: {bg}; color: {fg}; border: 1px solid {brd}; "
+        f"background-color: {c['bg_base']}; color: {fg}; border: 1px solid {c['border']}; "
         "border-radius: 3px; padding: 3px 8px; font-size: 11px; font-weight: 600;"
     )
 

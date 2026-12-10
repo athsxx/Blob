@@ -594,7 +594,7 @@ def main():
                     failed_n = getattr(dashboard.instruction_panel, "_fail_total", 0)
                     dashboard.instruction_panel.status_lbl.setText("✓  ALL STEPS COMPLETE")
                     dashboard.instruction_panel.status_lbl.setStyleSheet(
-                        "color: #2f6b45; font-size: 24px; font-weight: bold;"
+                        "color: #2E6F4E; font-size: 24px; font-weight: bold;"
                     )
                     dashboard.instruction_panel.countdown_lbl.setText("")
                 voice.announce_completion(passed_n, failed_n)

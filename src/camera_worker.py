@@ -983,16 +983,16 @@ class CameraWorker:
             hole_id = roi['hole_id']
             cx, cy, w, h, angle = self._scaled_roi(roi)
 
-            # High-contrast industrial overlay colors (BGR):
-            # Green = laser detected, Cyan-Blue = active insert, Amber = expected output, Crisp White/Silver = idle.
+            # Desaturated industrial instrument overlay colors (BGR):
+            # Sage = laser detected, Steel-Blue = active insert, Ochre = expected output, Technical Silver = idle.
             if light_seen:
-                color = (95, 235, 80)
+                color = (128, 194, 118)
             elif is_input:
-                color = (255, 200, 0)
+                color = (196, 152, 82)
             elif is_output:
-                color = (35, 205, 255)
+                color = (88, 172, 214)
             else:
-                color = (232, 236, 242)
+                color = (218, 222, 226)
 
             thickness = max(2, int(round((2.6 if is_active else 1.4) * res_scale)))
             halo_thick = thickness + max(2, int(round(1.6 * res_scale)))
@@ -1036,7 +1036,7 @@ class CameraWorker:
                 x2 = min(w_frame - 2, tx + tw + pad_x)
                 y2 = min(h_frame - 2, ty + baseline + pad_y)
                 border_w = max(1, int(round(1.5 * res_scale)))
-                cv2.rectangle(display, (x1, y1), (x2, y2), (16, 18, 24), -1)
+                cv2.rectangle(display, (x1, y1), (x2, y2), (22, 25, 31), -1)
                 cv2.rectangle(display, (x1, y1), (x2, y2), color, border_w)
                 cv2.putText(
                     display,
@@ -1044,7 +1044,7 @@ class CameraWorker:
                     (tx, ty),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     font_scale,
-                    (255, 255, 255),
+                    (236, 238, 242),
                     font_thick,
                     cv2.LINE_AA,
                 )
@@ -1088,7 +1088,7 @@ class CameraWorker:
                 display,
                 (bx - b_pad_x, by - bh - b_pad_y),
                 (banner_right_x, by + bbase + b_pad_y),
-                (16, 18, 24),
+                (22, 25, 31),
                 -1,
             )
             cv2.rectangle(
@@ -1096,7 +1096,7 @@ class CameraWorker:
                 (bx - b_pad_x, by - bh - b_pad_y),
                 (banner_right_x, by + bbase + b_pad_y),
                 banner_color,
-                max(1, int(round(1.4 * res_scale))),
+                max(1, int(round(1.2 * res_scale))),
             )
             cv2.putText(
                 display,
@@ -1104,7 +1104,7 @@ class CameraWorker:
                 (bx, by),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 b_scale,
-                (255, 255, 255),
+                (236, 238, 242),
                 b_thick,
                 cv2.LINE_AA,
             )
@@ -1127,7 +1127,7 @@ class CameraWorker:
                 display,
                 (pill_left_x, max(2, py - ph - p_pad_y)),
                 (min(w_frame - 2, px + pw + p_pad_x), min(h_frame - 2, py + pbase + p_pad_y)),
-                (16, 18, 24),
+                (22, 25, 31),
                 -1,
             )
             cv2.rectangle(
@@ -1135,7 +1135,7 @@ class CameraWorker:
                 (pill_left_x, max(2, py - ph - p_pad_y)),
                 (min(w_frame - 2, px + pw + p_pad_x), min(h_frame - 2, py + pbase + p_pad_y)),
                 pill_color,
-                max(1, int(round(1.4 * res_scale))),
+                max(1, int(round(1.2 * res_scale))),
             )
             cv2.putText(
                 display,
@@ -1143,7 +1143,7 @@ class CameraWorker:
                 (px, py),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 p_scale,
-                (255, 255, 255),
+                (236, 238, 242),
                 p_thick,
                 cv2.LINE_AA,
             )
@@ -1157,13 +1157,13 @@ class CameraWorker:
         if has_in and has_out:
             in_shown = ", ".join(sorted(self.highlight_inputs)) or str(self.target_hole_id)
             out_shown = ", ".join(sorted(self.highlight_outputs))
-            return _cv2_safe_text(f"INSERT: {in_shown} | LOOK: {out_shown}"), (255, 200, 0)
+            return _cv2_safe_text(f"INSERT: {in_shown} | LOOK: {out_shown}"), (196, 152, 82)
         if has_in:
             shown = ", ".join(sorted(self.highlight_inputs)) or str(self.target_hole_id)
-            return _cv2_safe_text(f"INSERT: {shown}"), (255, 200, 0)
+            return _cv2_safe_text(f"INSERT: {shown}"), (196, 152, 82)
         if has_out:
             shown = ", ".join(sorted(self.highlight_outputs))
-            return _cv2_safe_text(f"LOOK: {shown}"), (35, 205, 255)
+            return _cv2_safe_text(f"LOOK: {shown}"), (88, 172, 214)
         return None, None
 
     def _build_tracking_pill(self) -> Tuple[Optional[str], Optional[Tuple[int, int, int]]]:
@@ -1175,15 +1175,15 @@ class CameraWorker:
             if abs(st.dx) >= 1.0 or abs(st.dy) >= 1.0 or abs(st.dtheta_deg) >= 0.25:
                 return (
                     _cv2_safe_text(f"TRK {st.dx:+.0f},{st.dy:+.0f}px {st.dtheta_deg:+.1f}°"),
-                    (95, 235, 80),
+                    (128, 194, 118),
                 )
-            return "TRK LOCKED", (80, 175, 95)
+            return "TRK LOCKED", (112, 168, 108)
         if st.state == "frozen":
-            return "TRK HOLD", (35, 205, 255)
+            return "TRK HOLD", (88, 172, 214)
         if st.state == "out_of_range":
-            return "TRK LIMIT", (70, 80, 245)
+            return "TRK LIMIT", (96, 102, 205)
         if st.state == "lost":
-            return "TRK LOST", (50, 140, 245)
+            return "TRK LOST", (96, 102, 205)
         return None, None
     
     def run(self):

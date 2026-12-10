@@ -227,7 +227,7 @@ class FaceAssignWizardDialog(QDialog):
         img.setAlignment(Qt.AlignmentFlag.AlignCenter)
         img.setMinimumHeight(140)
         img.setStyleSheet(
-            f"background-color: {c['camera_bg']}; color: #9DA3AE; "
+            f"background-color: {c['bg_stage']}; color: {c['text_secondary']}; "
             f"border: 1px solid {c['border']}; border-radius: 4px;"
         )
         pix = _bgr_to_pixmap(cam.get("frame"))

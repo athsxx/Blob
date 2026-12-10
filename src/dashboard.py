@@ -63,25 +63,31 @@ def _slug_preview(text: str, fallback: str) -> str:
 
 def _step_tree(face: str, hole: str, outs: List[Dict], theme: Optional[str] = None) -> str:
     """One insert hole, then each place the light should appear, in order."""
-    c = theme_tokens(theme) if HAS_PYQT6 else {"laser_input": "#0078D4", "laser_output": "#C2820A", "ink_muted": "#737A88"}
+    c = theme_tokens(theme) if HAS_PYQT6 else {
+        "text_primary": "#18181B",
+        "text_secondary": "#52525B",
+        "text_muted": "#8A8A93",
+        "signal_info": "#2F6690",
+        "signal_warn": "#9A6B26",
+    }
     hole_clean = _clean_ui_hole(hole)
     lines = [
-        f"<div style='color:{c['laser_input']};font-weight:700;font-size:13.5px;margin-bottom:6px'>"
-        f"Insert: Face {_face_label(face)} · {hole_clean}</div>"
+        f"<div style='color:{c['text_primary']};font-weight:600;font-size:13px;margin-bottom:6px'>"
+        f"<span style='color:{c['signal_info']};'>●</span> &nbsp;Insert: Face {_face_label(face)} · {hole_clean}</div>"
     ]
     for index, out in enumerate(outs, start=1):
         out_hole = _clean_ui_hole(out.get("hole_id", "?"))
         opt = (
-            f" <span style='color:{c['ink_muted']};font-weight:400'>(optional)</span>"
+            f" <span style='color:{c['text_muted']};font-weight:400'>(optional)</span>"
             if not out.get("mandatory", True)
             else ""
         )
         lines.append(
-            f"<div style='color:{c['laser_output']};font-size:13px;font-weight:600;margin-top:3px'>"
-            f"Light {index}: Face {_face_label(out.get('face', '?'))} · {out_hole}{opt}</div>"
+            f"<div style='color:{c['text_secondary']};font-size:12.5px;font-weight:500;margin-top:3px'>"
+            f"<span style='color:{c['signal_warn']};'>●</span> &nbsp;Light {index}: Face {_face_label(out.get('face', '?'))} · {out_hole}{opt}</div>"
         )
     if not outs:
-        lines.append(f"<div style='color:{c['ink_muted']};font-size:12.5px'>No light-out hole</div>")
+        lines.append(f"<div style='color:{c['text_muted']};font-size:12.5px'>No light-out hole</div>")
     return "".join(lines)
 
 
@@ -250,7 +256,7 @@ if HAS_PYQT6:
             self.feed_label.setMinimumSize(80, 56)
             self.feed_label.setText(f"{label_text}\nNO SIGNAL")
             self.feed_label.setStyleSheet(
-                "background-color: #0E1014; color: #FFFFFF; "
+                "background-color: #121418; color: #CBD5E1; "
                 "font-family: 'Cascadia Mono', 'Consolas', monospace; font-size: 11.5px; font-weight: 600;"
             )
             self.feed_label.setToolTip(
@@ -291,36 +297,35 @@ if HAS_PYQT6:
             if laser_ok:
                 self._role_badge.setText("LASER OK")
                 self._role_badge.setStyleSheet(
-                    "background-color: #143624; color: #4ADE80; border: 1px solid #22C55E; "
+                    "background-color: #232730; color: #64C48E; border: 1px solid #3B414E; "
                     "font-size: 9.5px; font-weight: 700; padding: 1px 5px; border-radius: 2px;"
                 )
                 self._role_badge.show()
             elif stray:
                 self._role_badge.setText("STRAY")
                 self._role_badge.setStyleSheet(
-                    "background-color: #4A1818; color: #FCA5A5; border: 1px solid #EF4444; "
+                    "background-color: #351F21; color: #DF7A7A; border: 1px solid #C86464; "
                     "font-size: 9.5px; font-weight: 700; padding: 1px 5px; border-radius: 2px;"
                 )
                 self._role_badge.show()
             elif role == "input":
                 self._role_badge.setText("INSERT")
                 self._role_badge.setStyleSheet(
-                    "background-color: #0F2E44; color: #38BDF8; border: 1px solid #38BDF8; "
+                    "background-color: #232730; color: #78B0DC; border: 1px solid #3B414E; "
                     "font-size: 9.5px; font-weight: 700; padding: 1px 5px; border-radius: 2px;"
                 )
                 self._role_badge.show()
             elif role == "output":
                 self._role_badge.setText("OUTPUT")
                 self._role_badge.setStyleSheet(
-                    "background-color: #3D2808; color: #FBBF24; border: 1px solid #F59E0B; "
+                    "background-color: #232730; color: #D9AA5B; border: 1px solid #3B414E; "
                     "font-size: 9.5px; font-weight: 700; padding: 1px 5px; border-radius: 2px;"
                 )
                 self._role_badge.show()
             elif role == "both":
                 self._role_badge.setText("IN + OUT")
                 self._role_badge.setStyleSheet(
-                    "background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0F2E44, stop:1 #3D2808); "
-                    "color: #F8FAFC; border: 1px solid #38BDF8; "
+                    "background-color: #232730; color: #E2E8F0; border: 1px solid #3B414E; "
                     "font-size: 9.5px; font-weight: 700; padding: 1px 5px; border-radius: 2px;"
                 )
                 self._role_badge.show()
@@ -336,14 +341,8 @@ if HAS_PYQT6:
             if hole_id:
                 self._full_target_text = str(hole_id)
                 self._target_lbl.setToolTip(self._full_target_text)
-                if role == "input":
-                    fg = "#7DD3FC"
-                elif role == "both":
-                    fg = "#E0F2FE"
-                else:
-                    fg = "#FDE68A"
                 self._target_lbl.setStyleSheet(
-                    f"color: {fg}; font-size: 10.5px; font-weight: 600; background: transparent;"
+                    "color: #CBD5E1; font-size: 10.5px; font-weight: 500; background: transparent;"
                 )
                 self._target_lbl.show()
                 self._update_elided_target()
@@ -436,28 +435,28 @@ if HAS_PYQT6:
             if state == "locked":
                 self._track_lbl.setText(f"{ix:+d},{iy:+d}px")
                 self._track_lbl.setStyleSheet(
-                    "background-color: #143624; color: #4ADE80; border: 1px solid #22C55E; "
+                    "background-color: #232730; color: #64C48E; border: 1px solid #3B414E; "
                     "font-family: 'Cascadia Mono', 'Consolas', monospace; "
                     "font-size: 9.5px; font-weight: 700; padding: 1px 5px; border-radius: 2px;"
                 )
             elif state == "frozen":
                 self._track_lbl.setText("HOLD")
                 self._track_lbl.setStyleSheet(
-                    "background-color: #3D2808; color: #FBBF24; border: 1px solid #F59E0B; "
+                    "background-color: #232730; color: #D9AA5B; border: 1px solid #3B414E; "
                     "font-family: 'Cascadia Mono', 'Consolas', monospace; "
                     "font-size: 9.5px; font-weight: 700; padding: 1px 5px; border-radius: 2px;"
                 )
             elif state == "out_of_range":
                 self._track_lbl.setText("LIMIT")
                 self._track_lbl.setStyleSheet(
-                    "background-color: #4A1818; color: #FCA5A5; border: 1px solid #EF4444; "
+                    "background-color: #351F21; color: #DF7A7A; border: 1px solid #C86464; "
                     "font-family: 'Cascadia Mono', 'Consolas', monospace; "
                     "font-size: 9.5px; font-weight: 700; padding: 1px 5px; border-radius: 2px;"
                 )
             else:
                 self._track_lbl.setText("LOST")
                 self._track_lbl.setStyleSheet(
-                    "background-color: #4A1818; color: #FCA5A5; border: 1px solid #EF4444; "
+                    "background-color: #351F21; color: #DF7A7A; border: 1px solid #C86464; "
                     "font-family: 'Cascadia Mono', 'Consolas', monospace; "
                     "font-size: 9.5px; font-weight: 700; padding: 1px 5px; border-radius: 2px;"
                 )
@@ -565,33 +564,31 @@ if HAS_PYQT6:
         def _style_row_active(self, idx: int, theme: Optional[str] = None) -> None:
             c = theme_tokens(theme)
             self._frames[idx].setStyleSheet(
-                f"background-color: {c['row_selected']}; "
-                f"border-left: 3px solid {c['row_selected_border']}; border-radius: 3px;"
+                f"background-color: {c['surface_selected']}; "
+                f"border-left: 2px solid {c['accent']}; border-radius: 3px;"
             )
             self._labels[idx].setStyleSheet(
-                f"color: {c['ink']}; font-size: 11.5px; font-weight: 600;"
+                f"color: {c['text_primary']}; font-size: 11.5px; font-weight: 600;"
             )
             self._icons[idx].setText("▸")
             self._icons[idx].setStyleSheet(
-                f"color: {c['row_selected_border']}; font-size: 12px; font-weight: 700; min-width: 14px;"
+                f"color: {c['accent']}; font-size: 12px; font-weight: 700; min-width: 14px;"
             )
 
         def _style_row_result(self, idx: int, passed: bool, theme: Optional[str] = None) -> None:
             c = theme_tokens(theme)
             if passed:
-                self._frames[idx].setStyleSheet(
-                    f"background-color: {c['pass_bg']}; border-left: 3px solid {c['pass']}; border-radius: 3px;"
-                )
-                self._labels[idx].setStyleSheet(f"color: {c['pass']}; font-size: 11.5px;")
+                self._frames[idx].setStyleSheet("background: transparent; border-radius: 3px;")
+                self._labels[idx].setStyleSheet(f"color: {c['text_secondary']}; font-size: 11.5px;")
                 self._icons[idx].setText("✓")
-                self._icons[idx].setStyleSheet(f"color: {c['pass']}; font-size: 11.5px; font-weight: 700; min-width: 14px;")
+                self._icons[idx].setStyleSheet(f"color: {c['signal_pass']}; font-size: 11.5px; font-weight: 700; min-width: 14px;")
             else:
                 self._frames[idx].setStyleSheet(
-                    f"background-color: {c['fail_bg']}; border-left: 3px solid {c['fail']}; border-radius: 3px;"
+                    f"background-color: {c['surface_selected']}; border-left: 2px solid {c['signal_fail']}; border-radius: 3px;"
                 )
-                self._labels[idx].setStyleSheet(f"color: {c['fail']}; font-size: 11.5px;")
+                self._labels[idx].setStyleSheet(f"color: {c['signal_fail']}; font-size: 11.5px;")
                 self._icons[idx].setText("✕")
-                self._icons[idx].setStyleSheet(f"color: {c['fail']}; font-size: 11.5px; font-weight: 700; min-width: 14px;")
+                self._icons[idx].setStyleSheet(f"color: {c['signal_fail']}; font-size: 11.5px; font-weight: 700; min-width: 14px;")
 
         def load_sequence(self, sequence: List[Dict]) -> None:
             for f in self._frames:
@@ -686,9 +683,9 @@ if HAS_PYQT6:
             row = QHBoxLayout()
             row.addStretch(1)
             self.btn_fail = QPushButton("Fail")
-            self.btn_fail.setObjectName("btnStop")
+            self.btn_fail.setObjectName("btnManualFail")
             self.btn_pass = QPushButton("Pass")
-            self.btn_pass.setObjectName("btnStart")
+            self.btn_pass.setObjectName("btnManualPass")
             self.btn_fail.clicked.connect(lambda: self._choose("FAIL"))
             self.btn_pass.clicked.connect(lambda: self._choose("PASS"))
             row.addWidget(self.btn_fail)
@@ -755,9 +752,9 @@ if HAS_PYQT6:
             radio_row = QHBoxLayout()
             radio_row.addWidget(QLabel("Result"))
             self.radio_pass = QRadioButton("PASS")
-            self.radio_pass.setStyleSheet(f"color: {c['pass']}; font-weight: 600;")
+            self.radio_pass.setStyleSheet(f"color: {c['text_primary']}; font-weight: 600;")
             self.radio_fail = QRadioButton("FAIL")
-            self.radio_fail.setStyleSheet(f"color: {c['fail']}; font-weight: 600;")
+            self.radio_fail.setStyleSheet(f"color: {c['text_primary']}; font-weight: 600;")
             self.radio_pass.setChecked(True)
             grp = QButtonGroup(self)
             grp.addButton(self.radio_pass)
@@ -818,14 +815,13 @@ if HAS_PYQT6:
             bl.setContentsMargins(20, 18, 20, 16)
             bl.setSpacing(12)
 
-            # Verdict Banner
+            # Verdict Banner (calm neutral + 3px semantic left hairline)
             all_pass = failed_count == 0
             banner = QFrame()
-            b_bg = c["pass_bg"] if all_pass else c["fail_bg"]
-            b_fg = c["pass"] if all_pass else c["fail"]
-            b_brd = c["pass_border"] if all_pass else c["fail_border"]
+            b_sig = c["signal_pass"] if all_pass else c["signal_fail"]
             banner.setStyleSheet(
-                f"background-color: {b_bg}; border: 1px solid {b_brd}; border-radius: 4px;"
+                f"background-color: {c['bg_subtle']}; border: 1px solid {c['border']}; "
+                f"border-left: 3px solid {b_sig}; border-radius: 4px;"
             )
             bnl = QHBoxLayout(banner)
             bnl.setContentsMargins(14, 10, 14, 10)
@@ -835,7 +831,7 @@ if HAS_PYQT6:
                 else f"Inspection complete — {failed_count} failed ({passed_count} passed)"
             )
             v_lbl = QLabel(verdict_txt)
-            v_lbl.setStyleSheet(f"color: {b_fg}; font-size: 14px; font-weight: 700;")
+            v_lbl.setStyleSheet(f"color: {c['text_primary']}; font-size: 14px; font-weight: 700;")
             bnl.addWidget(v_lbl)
             bl.addWidget(banner)
 
@@ -1071,9 +1067,9 @@ if HAS_PYQT6:
             manual_row = QHBoxLayout()
             manual_row.setSpacing(8)
             self.btn_manual_fail = QPushButton("Fail")
-            self.btn_manual_fail.setObjectName("btnStop")
+            self.btn_manual_fail.setObjectName("btnManualFail")
             self.btn_manual_pass = QPushButton("Pass")
-            self.btn_manual_pass.setObjectName("btnStart")
+            self.btn_manual_pass.setObjectName("btnManualPass")
             self.btn_manual_fail.clicked.connect(lambda: self.sig_manual_result.emit("FAIL"))
             self.btn_manual_pass.clicked.connect(lambda: self.sig_manual_result.emit("PASS"))
             self.btn_manual_fail.hide()
@@ -1124,13 +1120,13 @@ if HAS_PYQT6:
             self.btn_prev_step.setIcon(make_svg_icon("chevron_left", c["ink"], 13))
             self.btn_next_step.setIcon(make_svg_icon("chevron_right", c["ink"], 13))
             self.pass_count.setStyleSheet(
-                f"color: {c['pass']}; font-family: 'Cascadia Mono', monospace; font-size: 20px; font-weight: 700;"
+                f"color: {c['text_primary']}; font-family: 'Cascadia Mono', monospace; font-size: 20px; font-weight: 700;"
             )
-            self._pass_lbl.setStyleSheet(f"color: {c['pass']}; font-size: 10.5px; font-weight: 700;")
+            self._pass_lbl.setStyleSheet(f"color: {c['signal_pass']}; font-size: 10.5px; font-weight: 700;")
             self.fail_count.setStyleSheet(
-                f"color: {c['fail']}; font-family: 'Cascadia Mono', monospace; font-size: 20px; font-weight: 700;"
+                f"color: {c['text_primary']}; font-family: 'Cascadia Mono', monospace; font-size: 20px; font-weight: 700;"
             )
-            self._fail_lbl.setStyleSheet(f"color: {c['fail']}; font-size: 10.5px; font-weight: 700;")
+            self._fail_lbl.setStyleSheet(f"color: {c['signal_fail']}; font-size: 10.5px; font-weight: 700;")
             self._update_timeout_bar_color(self.timeout_bar.value() // 10, theme)
             if self._last_step is not None:
                 self.tree_lbl.setText(
@@ -1268,7 +1264,7 @@ if HAS_PYQT6:
 
         def _update_timeout_bar_color(self, seconds: int, theme: Optional[str] = None) -> None:
             c = theme_tokens(theme)
-            bar_color = c["fail"] if seconds <= 10 else (c["warn"] if seconds <= 20 else c["accent"])
+            bar_color = c["signal_fail"] if seconds <= 10 else (c["signal_warn"] if seconds <= 20 else c["text_secondary"])
             self.timeout_bar.setStyleSheet(
                 f"QProgressBar {{ border: none; background-color: {c['border']}; border-radius: 3px; }}"
                 f"QProgressBar::chunk {{ background-color: {bar_color}; border-radius: 3px; }}"
@@ -1406,7 +1402,8 @@ if HAS_PYQT6:
 
             div = QFrame()
             div.setFrameShape(QFrame.Shape.HLine)
-            div.setStyleSheet("color: transparent; border-top: 1px solid palette(mid);")
+            div.setFixedHeight(1)
+            div.setStyleSheet(f"background-color: {theme_tokens()['border']}; border: none;")
             tl.addSpacing(4)
             tl.addWidget(div)
 
@@ -1521,7 +1518,7 @@ if HAS_PYQT6:
                 self.setup_infobar.show()
             else:
                 self.cell_badge.setText("6 / 6 mapped")
-                self.cell_badge.setStyleSheet(f"color: {c['pass']}; font-family: 'Cascadia Mono', monospace; font-weight: 600;")
+                self.cell_badge.setStyleSheet(f"color: {c['text_secondary']}; font-family: 'Cascadia Mono', monospace; font-weight: 600;")
                 self.lbl_port_map.setText("6 of 6 faces mapped")
                 self.setup_infobar.hide()
             self._update_next_hint()
@@ -1607,7 +1604,8 @@ if HAS_PYQT6:
 
             div = QFrame()
             div.setFrameShape(QFrame.Shape.HLine)
-            div.setStyleSheet("color: transparent; border-top: 1px solid palette(mid);")
+            div.setFixedHeight(1)
+            div.setStyleSheet(f"background-color: {theme_tokens()['border']}; border: none;")
             tl.addWidget(div)
 
             meta_form = QFormLayout()
@@ -2101,11 +2099,19 @@ if HAS_PYQT6:
             self.lbl_rule_id.setText(str(rid))
             if is_manual:
                 self.exec_badge.setText("Manual · No timer")
-                self.exec_badge.setStyleSheet(f"color: {c['warn']}; font-family: 'Cascadia Mono', monospace; font-weight: 600;")
+                self.exec_badge.setStyleSheet(
+                    f"background-color: {c['bg_base']}; color: {c['signal_warn']}; "
+                    f"border: 1px solid {c['border']}; border-radius: 3px; padding: 2px 7px; "
+                    "font-family: 'Cascadia Mono', monospace; font-weight: 600;"
+                )
                 self.lbl_logic.setText("Operator Pass / Fail · No timer")
             else:
                 self.exec_badge.setText("Auto · 2.0 s dwell")
-                self.exec_badge.setStyleSheet(f"color: {c['pass']}; font-family: 'Cascadia Mono', monospace; font-weight: 600;")
+                self.exec_badge.setStyleSheet(
+                    f"background-color: {c['bg_base']}; color: {c['text_secondary']}; "
+                    f"border: 1px solid {c['border']}; border-radius: 3px; padding: 2px 7px; "
+                    "font-family: 'Cascadia Mono', monospace; font-weight: 600;"
+                )
                 self.lbl_logic.setText(f"{rule.get('logic', 'AND')} · 60 s timeout")
 
         def reload_from_disk(self) -> None:
@@ -2413,7 +2419,7 @@ if HAS_PYQT6:
                     placed_n = sum(1 for h in req if h in drawn or canonical_hole_key(h) in drawn_keys)
                     total_req += len(req)
                     total_placed += placed_n
-                    color = c["pass"] if placed_n >= len(req) else c["warn"]
+                    color = c["text_secondary"] if placed_n >= len(req) else c["signal_warn"]
                     face_chips.append(
                         f"<span style='color:{color};font-weight:600'>Face {face}: {placed_n}/{len(req)}</span>"
                     )
@@ -2427,11 +2433,11 @@ if HAS_PYQT6:
                     f"Mapped ({len(cam_usb) or 6} faces)" if pm_ok else "Required — not mapped yet"
                 )
                 self.lbl_assign_status.setStyleSheet(
-                    f"color: {c['pass'] if pm_ok else c['warn']}; font-family: 'Cascadia Mono', monospace; font-size: 11.5px;"
+                    f"color: {c['text_secondary'] if pm_ok else c['signal_warn']}; font-family: 'Cascadia Mono', monospace; font-size: 11.5px;"
                 )
                 self.lbl_roi_status.setText(f"{total_placed} / {total_req} rule holes placed")
                 self.lbl_roi_status.setStyleSheet(
-                    f"color: {c['pass'] if not missing else c['warn']}; font-family: 'Cascadia Mono', monospace; font-size: 11.5px;"
+                    f"color: {c['text_secondary'] if not missing else c['signal_warn']}; font-family: 'Cascadia Mono', monospace; font-size: 11.5px;"
                 )
                 self.lbl_rules_status.setText(f"{len(rules)} rules loaded ({folder})")
 
@@ -2799,13 +2805,13 @@ if HAS_PYQT6:
             shl.setSpacing(6)
 
             legend = QLabel(
-                "<span style='color:#38BDF8;font-weight:700;'>● Cyan</span> Insert"
+                "<span style='color:#6BA3CC;'>●</span> Insert"
                 " &nbsp;·&nbsp; "
-                "<span style='color:#F59E0B;font-weight:700;'>● Amber</span> Output"
+                "<span style='color:#C79A4B;'>●</span> Output"
                 " &nbsp;·&nbsp; "
-                "<span style='color:#4ADE80;font-weight:700;'>● Green</span> Laser"
+                "<span style='color:#4EA879;'>●</span> Laser"
                 " &nbsp;·&nbsp; "
-                "<span style='color:#F87171;font-weight:700;'>● Red</span> Stray"
+                "<span style='color:#C86464;'>●</span> Stray"
             )
             legend.setObjectName("cameraLegend")
             legend.setTextFormat(Qt.TextFormat.RichText)
@@ -2965,8 +2971,8 @@ if HAS_PYQT6:
 
             c = theme_tokens(self._theme)
             self.btn_start.setIcon(make_svg_icon("play", "#FFFFFF", 13))
-            self.btn_stop.setIcon(make_svg_icon("stop", "#FFFFFF", 13))
-            self.btn_pause.setIcon(make_svg_icon("pause", c["warn"], 13))
+            self.btn_stop.setIcon(make_svg_icon("stop", c["signal_fail"], 13))
+            self.btn_pause.setIcon(make_svg_icon("pause", c["text_secondary"], 13))
             self.btn_resume.setIcon(make_svg_icon("resume", "#FFFFFF", 13))
             self.btn_override.setIcon(make_svg_icon("override", c["ink"], 13))
             self.btn_voice.setIcon(
@@ -3568,12 +3574,12 @@ if HAS_PYQT6:
 
         def _refresh_stage_button_icons(self) -> None:
             self.btn_track_toggle.setIcon(
-                make_svg_icon("crosshair", "#4ADE80" if self._tracking_enabled else "#D1D5DB", 12)
+                make_svg_icon("crosshair", "#4EA879" if self._tracking_enabled else "#9CA3AF", 12)
             )
             self.btn_lock_ref.setIcon(make_svg_icon("lock", "#D1D5DB", 12))
             self.btn_reset_track.setIcon(make_svg_icon("refresh", "#D1D5DB", 12))
             self.btn_idle_rail.setIcon(
-                make_svg_icon("layers", "#7DD3FC" if self._idle_rail_visible else "#D1D5DB", 12)
+                make_svg_icon("layers", "#6BA3CC" if self._idle_rail_visible else "#9CA3AF", 12)
             )
             self.btn_unpin_solo.setIcon(make_svg_icon("x", "#D1D5DB", 12))
 
