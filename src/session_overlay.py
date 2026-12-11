@@ -16,6 +16,7 @@ class SessionBusyOverlay(QWidget):
         super().__init__(parent)
         self.setObjectName("sessionBusyOverlay")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.hide()
 
         self._card = QFrame(self)
@@ -89,12 +90,16 @@ class SessionBusyOverlay(QWidget):
             self.setGeometry(self.parent().rect())
         self.raise_()
         self.show()
+        self.setFocus(Qt.FocusReason.OtherFocusReason)
         if not self._timer.isActive():
             self._timer.start()
 
     def clear(self) -> None:
         self._timer.stop()
         self.hide()
+
+    def keyPressEvent(self, event) -> None:
+        event.accept()
 
     def _tick(self) -> None:
         if self.parent() is not None:

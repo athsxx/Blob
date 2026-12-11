@@ -224,7 +224,8 @@ class UiRevampEndToEndTests(unittest.TestCase):
             )
             self.assertAlmostEqual(pm.width() / pm.height(), 640 / 400, delta=0.05)
 
-            win.btn_stop.click()
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+                win.btn_stop.click()
             self.assertIn("stop", events)
             self.assertTrue(win.btn_start.isEnabled())
             win.close()

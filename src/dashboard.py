@@ -25,12 +25,14 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import numpy as np
 
 from config_loader import (
+    delete_manifold_entry,
     face_roi_basename,
     load_last_manifold,
     load_last_session,
     manifold_folder_for_label,
     manifold_labels,
     mark_setup_complete,
+    rename_manifold_entry,
     save_last_manifold,
     save_last_session,
     setup_is_complete,
@@ -61,7 +63,33 @@ def _slug_preview(text: str, fallback: str) -> str:
     return cleaned[:40] if cleaned else fallback
 
 
-def _step_tree(face: str, hole: str, outs: List[Dict], theme: Optional[str] = None) -> str:
+def _output_matches_detected(out: Dict[str, Any], detected: Set[str], detected_canon: Set[str]) -> bool:
+    """Return True if at least one candidate face of `out` is currently lit in `detected`."""
+    if not detected and not detected_canon:
+        return False
+    try:
+        from connectivity_rules_io import canonical_hole_key
+    except ImportError:
+        canonical_hole_key = lambda x: re.sub(r"[^A-Z0-9]+", "", str(x or "").upper())
+    out_hole = str(out.get("hole_id", "")).strip()
+    if not out_hole:
+        return False
+    out_canon = canonical_hole_key(_clean_ui_hole(out_hole))
+    for f in parse_face_to_faces(str(out.get("face", ""))):
+        if f"{f}_{out_hole}" in detected or f"{f}_{_clean_ui_hole(out_hole)}" in detected:
+            return True
+        if out_canon and f"{f}_{out_canon}" in detected_canon:
+            return True
+    return False
+
+
+def _step_tree(
+    face: str,
+    hole: str,
+    outs: List[Dict],
+    theme: Optional[str] = None,
+    detected: Optional[List[str]] = None,
+) -> str:
     """One insert hole, then each place the light should appear, in order."""
     c = theme_tokens(theme) if HAS_PYQT6 else {
         "text_primary": "#18181B",
@@ -69,7 +97,21 @@ def _step_tree(face: str, hole: str, outs: List[Dict], theme: Optional[str] = No
         "text_muted": "#8A8A93",
         "signal_info": "#2F6690",
         "signal_warn": "#9A6B26",
+        "signal_pass": "#2E6F4E",
     }
+    try:
+        from connectivity_rules_io import canonical_hole_key
+    except ImportError:
+        canonical_hole_key = lambda x: re.sub(r"[^A-Z0-9]+", "", str(x or "").upper())
+    det_set: Set[str] = {str(x) for x in (detected or []) if x}
+    det_canon: Set[str] = set()
+    for raw_k in det_set:
+        if "_" in raw_k:
+            pf, ph = raw_k.split("_", 1)
+            ck = canonical_hole_key(_clean_ui_hole(ph))
+            if ck:
+                det_canon.add(f"{pf.upper()}_{ck}")
+
     hole_clean = _clean_ui_hole(hole)
     lines = [
         f"<div style='color:{c['text_primary']};font-weight:600;font-size:13px;margin-bottom:6px'>"
@@ -77,14 +119,18 @@ def _step_tree(face: str, hole: str, outs: List[Dict], theme: Optional[str] = No
     ]
     for index, out in enumerate(outs, start=1):
         out_hole = _clean_ui_hole(out.get("hole_id", "?"))
+        is_lit = _output_matches_detected(out, det_set, det_canon)
         opt = (
             f" <span style='color:{c['text_muted']};font-weight:400'>(optional)</span>"
             if not out.get("mandatory", True)
             else ""
         )
+        dot_color = c["signal_pass"] if is_lit else c["signal_warn"]
+        row_color = c["signal_pass"] if is_lit else c["text_secondary"]
+        weight = "700" if is_lit else "500"
         lines.append(
-            f"<div style='color:{c['text_secondary']};font-size:12.5px;font-weight:500;margin-top:3px'>"
-            f"<span style='color:{c['signal_warn']};'>●</span> &nbsp;Light {index}: Face {_face_label(out.get('face', '?'))} · {out_hole}{opt}</div>"
+            f"<div style='color:{row_color};font-size:12.5px;font-weight:{weight};margin-top:3px'>"
+            f"<span style='color:{dot_color};'>●</span> &nbsp;Light {index}: Face {_face_label(out.get('face', '?'))} · {out_hole}{opt}</div>"
         )
     if not outs:
         lines.append(f"<div style='color:{c['text_muted']};font-size:12.5px'>No light-out hole</div>")
@@ -108,6 +154,7 @@ try:
         QGridLayout,
         QHBoxLayout,
         QHeaderView,
+        QInputDialog,
         QLabel,
         QLineEdit,
         QMainWindow,
@@ -717,6 +764,11 @@ if HAS_PYQT6:
             self.sig_result.emit(result)
             self.accept()
 
+        def reject(self) -> None:
+            if not self._chosen:
+                return
+            super().reject()
+
         def closeEvent(self, event) -> None:
             if not self._chosen:
                 event.ignore()
@@ -1142,6 +1194,10 @@ if HAS_PYQT6:
             self._current_manual = False
             self._last_step: Optional[Dict] = None
             self._last_total = 0
+            self._last_detected: List[str] = []
+            self._visual_state: str = "waiting"
+            self._last_countdown_s: int = 60
+            self._last_monitor_pct: int = 0
             self.apply_theme()
 
         def apply_theme(self, theme: Optional[str] = None) -> None:
@@ -1157,6 +1213,31 @@ if HAS_PYQT6:
             )
             self._fail_lbl.setStyleSheet(f"color: {c['signal_fail']}; font-size: 10.5px; font-weight: 700;")
             self._update_timeout_bar_color(self.timeout_bar.value() // 10, theme)
+            # Re-apply dynamic status_lbl / monitor_bar / countdown_lbl theme colors
+            if self._visual_state == "pass":
+                self.status_lbl.setStyleSheet(f"color: {c['pass']}; font-size: 22px; font-weight: 700;")
+            elif self._visual_state == "fail":
+                self.status_lbl.setStyleSheet(f"color: {c['fail']}; font-size: 22px; font-weight: 700;")
+            elif self._visual_state == "complete_pass":
+                self.status_lbl.setStyleSheet(f"color: {c['pass']}; font-size: 18px; font-weight: 700;")
+            elif self._visual_state == "complete_fail":
+                self.status_lbl.setStyleSheet(f"color: {c['fail']}; font-size: 18px; font-weight: 700;")
+            elif self._visual_state in ("manual", "monitoring"):
+                self.status_lbl.setStyleSheet(f"color: {c['accent']}; font-size: 17px; font-weight: 700;")
+                if self._visual_state == "monitoring":
+                    self.monitor_bar.setStyleSheet(
+                        f"QProgressBar {{ border: 1px solid {c['border']}; background-color: {c['pane']}; border-radius: 3px; }}"
+                        f"QProgressBar::chunk {{ background-color: {c['accent']}; border-radius: 2px; }}"
+                    )
+            else:
+                self.status_lbl.setStyleSheet(f"color: {c['ink_secondary']}; font-size: 17px; font-weight: 700;")
+            if self.countdown_lbl.text():
+                s = self._last_countdown_s
+                col = c["fail"] if s <= 10 else (c["warn"] if s <= 20 else c["ink_secondary"])
+                wt = "700" if s <= 20 else "600"
+                self.countdown_lbl.setStyleSheet(
+                    f"color: {col}; font-family: 'Cascadia Mono', monospace; font-weight: {wt};"
+                )
             if self._last_step is not None:
                 self.tree_lbl.setText(
                     _step_tree(
@@ -1164,12 +1245,14 @@ if HAS_PYQT6:
                         self._last_step.get("input_hole", "?"),
                         self._last_step.get("expected_outputs", []),
                         theme,
+                        detected=self._last_detected,
                     )
                 )
 
-        def show_step(self, step: Dict, total_steps: int) -> None:
+        def show_step(self, step: Dict, total_steps: int, allow_manual_actions: bool = False) -> None:
             self._last_step = step
             self._last_total = total_steps
+            self._last_detected = []
             num = step.get("step_num", "?")
             face = step.get("input_face", "?")
             hole = _clean_ui_hole(step.get("input_hole", "?"))
@@ -1181,9 +1264,24 @@ if HAS_PYQT6:
             self.tree_lbl.updateGeometry()
             self._current_manual = str(step.get("execution") or "auto") == "manual"
             if self._current_manual:
-                self._show_manual_waiting()
+                self._show_manual_waiting(show_buttons=allow_manual_actions)
             else:
                 self.set_waiting()
+
+        def set_detected_outputs(self, detected: List[str]) -> None:
+            norm = sorted(str(x) for x in (detected or []) if x)
+            if norm == self._last_detected:
+                return
+            self._last_detected = norm
+            if self._last_step is not None:
+                self.tree_lbl.setText(
+                    _step_tree(
+                        self._last_step.get("input_face", "?"),
+                        self._last_step.get("input_hole", "?"),
+                        self._last_step.get("expected_outputs", []),
+                        detected=self._last_detected,
+                    )
+                )
 
         def _hide_manual_buttons(self) -> None:
             self.btn_manual_pass.hide()
@@ -1191,6 +1289,8 @@ if HAS_PYQT6:
 
         def set_waiting(self) -> None:
             c = theme_tokens()
+            self._visual_state = "waiting"
+            self._last_countdown_s = 60
             self._hide_manual_buttons()
             self.status_lbl.setText("Waiting for laser")
             self.status_lbl.setStyleSheet(f"color: {c['ink_secondary']}; font-size: 17px; font-weight: 700;")
@@ -1202,10 +1302,14 @@ if HAS_PYQT6:
             self.timeout_bar.setValue(600)
             self._update_timeout_bar_color(60)
 
-        def _show_manual_waiting(self) -> None:
+        def _show_manual_waiting(self, show_buttons: bool = True) -> None:
             c = theme_tokens()
-            self.btn_manual_pass.show()
-            self.btn_manual_fail.show()
+            self._visual_state = "manual"
+            if show_buttons:
+                self.btn_manual_pass.show()
+                self.btn_manual_fail.show()
+            else:
+                self._hide_manual_buttons()
             self.status_lbl.setText("Manual check")
             self.status_lbl.setStyleSheet(f"color: {c['accent']}; font-size: 17px; font-weight: 700;")
             self.monitor_bar.hide()
@@ -1226,6 +1330,8 @@ if HAS_PYQT6:
                 self.monitor_bar.hide()
                 return
             c = theme_tokens()
+            self._visual_state = "monitoring"
+            self._last_monitor_pct = int(pct)
             self.status_lbl.setText("Monitoring signal…")
             self.status_lbl.setStyleSheet(f"color: {c['accent']}; font-size: 17px; font-weight: 700;")
             self.monitor_bar.setStyleSheet(
@@ -1237,6 +1343,7 @@ if HAS_PYQT6:
 
         def set_pass(self) -> None:
             c = theme_tokens()
+            self._visual_state = "pass"
             self._hide_manual_buttons()
             self.status_lbl.setText("PASS")
             self.status_lbl.setStyleSheet(f"color: {c['pass']}; font-size: 22px; font-weight: 700;")
@@ -1246,6 +1353,7 @@ if HAS_PYQT6:
 
         def set_fail(self) -> None:
             c = theme_tokens()
+            self._visual_state = "fail"
             self._hide_manual_buttons()
             self.status_lbl.setText("FAIL")
             self.status_lbl.setStyleSheet(f"color: {c['fail']}; font-size: 22px; font-weight: 700;")
@@ -1276,9 +1384,11 @@ if HAS_PYQT6:
             self.countdown_lbl.setText("")
             untested = max(0, int(total_steps) - self._pass_total - self._fail_total) if total_steps else 0
             if self._fail_total == 0 and untested == 0:
+                self._visual_state = "complete_pass"
                 self.status_lbl.setText("All steps passed")
                 self.status_lbl.setStyleSheet(f"color: {c['pass']}; font-size: 18px; font-weight: 700;")
             else:
+                self._visual_state = "complete_fail"
                 parts = []
                 if self._fail_total:
                     parts.append(f"{self._fail_total} failed")
@@ -1292,6 +1402,7 @@ if HAS_PYQT6:
             if self._current_manual:
                 return
             c = theme_tokens()
+            self._last_countdown_s = int(seconds_remaining)
             self.countdown_lbl.setText(f"Time left: {seconds_remaining} s")
             self.timeout_bar.setValue(max(0, seconds_remaining * 10))
             self._update_timeout_bar_color(seconds_remaining)
@@ -1322,6 +1433,7 @@ if HAS_PYQT6:
             self.setObjectName("radioOptionRow")
             self.setProperty("selected", "false")
             self.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
             lay = QHBoxLayout(self)
             lay.setContentsMargins(16, 14, 16, 14)
@@ -1360,6 +1472,13 @@ if HAS_PYQT6:
             if event.button() == Qt.MouseButton.LeftButton:
                 self.clicked.emit()
             super().mousePressEvent(event)
+
+        def keyPressEvent(self, event) -> None:
+            if event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                self.clicked.emit()
+                event.accept()
+                return
+            super().keyPressEvent(event)
 
     # ──────────────────────────────────────────────
     # Page 0: ModeSelectionPage (Screen 01 v4)
@@ -1441,9 +1560,9 @@ if HAS_PYQT6:
             self.btn_custom.clicked.connect(lambda: self.sig_mode_selected.emit("custom"))
 
             div = QFrame()
+            div.setObjectName("hairlineDivider")
             div.setFrameShape(QFrame.Shape.HLine)
             div.setFixedHeight(1)
-            div.setStyleSheet(f"background-color: {theme_tokens()['border']}; border: none;")
             tl.addSpacing(4)
             tl.addWidget(div)
 
@@ -1595,6 +1714,8 @@ if HAS_PYQT6:
         sig_open_camera_setup = pyqtSignal(str)
         sig_back = pyqtSignal()
         sig_add_manifold = pyqtSignal()
+        sig_rename_manifold = pyqtSignal(str)
+        sig_delete_manifold = pyqtSignal(str)
         sig_manifold_changed = pyqtSignal(str)
 
         def __init__(self, config_dir: str, project_root: str, parent=None):
@@ -1638,15 +1759,31 @@ if HAS_PYQT6:
             self.btn_add_manifold.setObjectName("pageSecondary")
             self.btn_add_manifold.setCursor(Qt.CursorShape.PointingHandCursor)
             self.btn_add_manifold.clicked.connect(self.sig_add_manifold.emit)
+            self.btn_rename_manifold = QPushButton("Rename")
+            self.btn_rename_manifold.setObjectName("pageSecondary")
+            self.btn_rename_manifold.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.btn_rename_manifold.setToolTip("Rename the selected custom manifold (DALIA is protected)")
+            self.btn_rename_manifold.clicked.connect(
+                lambda: self.sig_rename_manifold.emit(self.combo_manifold.currentText())
+            )
+            self.btn_delete_manifold = QPushButton("Delete")
+            self.btn_delete_manifold.setObjectName("pageSecondary")
+            self.btn_delete_manifold.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.btn_delete_manifold.setToolTip("Delete the selected custom manifold (DALIA is protected)")
+            self.btn_delete_manifold.clicked.connect(
+                lambda: self.sig_delete_manifold.emit(self.combo_manifold.currentText())
+            )
             recipe_row.addWidget(fld)
             recipe_row.addWidget(self.combo_manifold, stretch=1)
             recipe_row.addWidget(self.btn_add_manifold)
+            recipe_row.addWidget(self.btn_rename_manifold)
+            recipe_row.addWidget(self.btn_delete_manifold)
             tl.addLayout(recipe_row)
 
             div = QFrame()
+            div.setObjectName("hairlineDivider")
             div.setFrameShape(QFrame.Shape.HLine)
             div.setFixedHeight(1)
-            div.setStyleSheet(f"background-color: {theme_tokens()['border']}; border: none;")
             tl.addWidget(div)
 
             meta_form = QFormLayout()
@@ -1783,6 +1920,11 @@ if HAS_PYQT6:
         def _refresh_recipe_panel(self) -> None:
             c = theme_tokens()
             label = self.combo_manifold.currentText().strip() or "DALIA"
+            is_protected = label.upper() == "DALIA" or self.combo_manifold.count() <= 1
+            if hasattr(self, "btn_rename_manifold"):
+                self.btn_rename_manifold.setEnabled(label.upper() != "DALIA")
+            if hasattr(self, "btn_delete_manifold"):
+                self.btn_delete_manifold.setEnabled(not is_protected)
             folder = manifold_folder_for_label(label, self._config_dir) or "DALIA"
             self.lbl_config_folder.setText(f"config/{folder}/")
             try:
@@ -1904,6 +2046,8 @@ if HAS_PYQT6:
         sig_continue = pyqtSignal()
         sig_back = pyqtSignal()
         sig_add_manifold = pyqtSignal()
+        sig_rename_manifold = pyqtSignal(str)
+        sig_delete_manifold = pyqtSignal(str)
         sig_open_camera_setup = pyqtSignal(str)
         sig_manifold_changed = pyqtSignal(str)
 
@@ -1950,8 +2094,20 @@ if HAS_PYQT6:
             self.btn_add_manifold = QPushButton("New manifold")
             self.btn_add_manifold.setObjectName("pageSecondary")
             self.btn_add_manifold.clicked.connect(self.sig_add_manifold.emit)
+            self.btn_rename_manifold = QPushButton("Rename")
+            self.btn_rename_manifold.setObjectName("pageSecondary")
+            self.btn_rename_manifold.clicked.connect(
+                lambda: self.sig_rename_manifold.emit(self.combo_manifold.currentText())
+            )
+            self.btn_delete_manifold = QPushButton("Delete")
+            self.btn_delete_manifold.setObjectName("pageSecondary")
+            self.btn_delete_manifold.clicked.connect(
+                lambda: self.sig_delete_manifold.emit(self.combo_manifold.currentText())
+            )
             m_row.addWidget(self.combo_manifold, stretch=1)
             m_row.addWidget(self.btn_add_manifold)
+            m_row.addWidget(self.btn_rename_manifold)
+            m_row.addWidget(self.btn_delete_manifold)
 
             self.combo_face = QComboBox()
             self.combo_face.setObjectName("pageCombo")
@@ -2120,6 +2276,11 @@ if HAS_PYQT6:
             if not hasattr(self, "btn_go"):
                 return
             label = self.combo_manifold.currentText().strip() or "DALIA"
+            is_protected = label.upper() == "DALIA" or self.combo_manifold.count() <= 1
+            if hasattr(self, "btn_rename_manifold"):
+                self.btn_rename_manifold.setEnabled(label.upper() != "DALIA")
+            if hasattr(self, "btn_delete_manifold"):
+                self.btn_delete_manifold.setEnabled(not is_protected)
             ready = bool(self._rules_raw) and setup_is_complete(self._config_dir, label)
             self.btn_go.setText("Start manual check" if ready else "Continue to camera setup")
 
@@ -2490,9 +2651,24 @@ if HAS_PYQT6:
                     self.face_table.setItem(idx, 2, QTableWidgetItem(face_roi_basename(face)))
                     self.face_table.setItem(idx, 3, QTableWidgetItem(f"{placed_n} / {len(req)}"))
 
+                try:
+                    from capture_profile import load_capture_profile
+
+                    prof = load_capture_profile(config_dir)
+                    fourcc = str(prof.get("fourcc") or "MJPG").upper()
+                    self.lbl_cap_prof.setText(
+                        f"{int(prof.get('width', 1280))} × {int(prof.get('height', 800))}, "
+                        f"{int(float(prof.get('fps', 5)))} fps, {fourcc}"
+                    )
+                except Exception:
+                    pass
+
                 pm_ok = bool(check_port_map_exists(config_dir))
+                mapped_n = len(cam_usb) if cameras is not None else 6
+                if pm_ok and mapped_n == 0 and cameras is None:
+                    mapped_n = 6
                 self.lbl_assign_status.setText(
-                    f"Mapped ({len(cam_usb) or 6} faces)" if pm_ok else "Required — not mapped yet"
+                    f"Mapped ({mapped_n} of 6 faces)" if pm_ok else "Required — not mapped yet"
                 )
                 self.lbl_assign_status.setStyleSheet(
                     f"color: {c['text_secondary'] if pm_ok else c['signal_warn']}; font-family: 'Cascadia Mono', monospace; font-size: 11.5px;"
@@ -2612,6 +2788,8 @@ if HAS_PYQT6:
             self._session_records: List[Dict[str, Any]] = []
             self._manual_latched = False
             self._paused = False
+            self._header_pill_state: str = "stopped"
+            self._full_header_manifold_text: str = ""
             self._step_verdicts: Dict[int, bool] = {}
             self._manual_dialog: Optional[ManualCheckDialog] = None
 
@@ -2680,6 +2858,7 @@ if HAS_PYQT6:
             # Inline session badges (visible once manifold/job selected or on Live page)
             self.header_manifold_badge = QLabel("")
             self.header_manifold_badge.setObjectName("sessionStripBadge")
+            self.header_manifold_badge.setMinimumWidth(80)
             self.header_manifold_badge.hide()
             self.header_mode_badge = QLabel("")
             self.header_mode_badge.setObjectName("headerStatus")
@@ -2762,6 +2941,8 @@ if HAS_PYQT6:
             self.manifold_page.sig_open_camera_setup.connect(self._on_manifold_open_setup)
             self.manifold_page.sig_back.connect(self._on_manifold_back)
             self.manifold_page.sig_add_manifold.connect(self._on_add_manifold)
+            self.manifold_page.sig_rename_manifold.connect(self._on_rename_manifold)
+            self.manifold_page.sig_delete_manifold.connect(self._on_delete_manifold)
             self.manifold_page.sig_manifold_changed.connect(self._on_active_manifold_preview_changed)
             self.stacked_widget.addWidget(self.manifold_page)
 
@@ -2770,6 +2951,8 @@ if HAS_PYQT6:
             self.manual_setup_page.sig_continue.connect(self._on_manual_setup_continue)
             self.manual_setup_page.sig_back.connect(self._on_manual_setup_back)
             self.manual_setup_page.sig_add_manifold.connect(self._on_add_manifold)
+            self.manual_setup_page.sig_rename_manifold.connect(self._on_rename_manifold)
+            self.manual_setup_page.sig_delete_manifold.connect(self._on_delete_manifold)
             self.manual_setup_page.sig_open_camera_setup.connect(self._on_manual_open_setup)
             self.manual_setup_page.sig_manifold_changed.connect(self._on_active_manifold_preview_changed)
             self.stacked_widget.addWidget(self.manual_setup_page)
@@ -2805,9 +2988,10 @@ if HAS_PYQT6:
             cl.setSpacing(8)
 
             self.btn_start = self._make_btn("Start", "btnStart", self._on_start, enabled=False)
-            self.btn_stop = self._make_btn("Stop", "btnStop", self._on_stop, enabled=False)
+            self.btn_stop = self._make_btn("Stop", "btnStop", self._on_stop_clicked, enabled=False)
             self.btn_pause = self._make_btn("Pause", "btnPause", self._on_pause, enabled=False)
             self.btn_resume = self._make_btn("Resume", "btnResume", self._on_resume, enabled=False)
+            self.btn_resume.hide()
             for b in (self.btn_start, self.btn_stop, self.btn_pause, self.btn_resume):
                 cl.addWidget(b)
 
@@ -3044,9 +3228,16 @@ if HAS_PYQT6:
 
             self.godrej_logo.apply_theme(self._theme)
             self.mode_page.apply_theme(self._theme)
+            self.manifold_page._refresh_recipe_panel()
+            self.manual_setup_page._refresh_rule_preview()
             self.prep_page.apply_theme(self._theme)
+            cdir_theme = self.config_dir or os.path.join(self.project_root, "config")
+            self.prep_page.refresh_readiness(
+                cdir_theme, self.selected_manifold or "DALIA", self._all_camera_configs()
+            )
             self.step_list.apply_theme(self._theme)
             self.instruction_panel.apply_theme(self._theme)
+            self.header_status.setStyleSheet(_status_pill_qss(self._header_pill_state))
             if self._busy_overlay is not None:
                 self._busy_overlay.apply_theme(self._theme)
 
@@ -3126,8 +3317,15 @@ if HAS_PYQT6:
             self.status_cfg.setText(f"config/{folder}")
             if idx == 4:
                 if self._inspection_running:
+                    if self._paused:
+                        self.status_dot.setStyleSheet(f"color: {c['warn']}; font-size: 11px;")
+                        self.status_left.setText("Paused — cameras live")
+                    else:
+                        self.status_dot.setStyleSheet(f"color: {c['pass']}; font-size: 11px;")
+                        self.status_left.setText("Running — cameras live")
+                elif self._header_pill_state == "complete":
                     self.status_dot.setStyleSheet(f"color: {c['pass']}; font-size: 11px;")
-                    self.status_left.setText("Running — cameras live")
+                    self.status_left.setText("Inspection complete — cameras open")
                 elif self._cameras_ready:
                     self.status_dot.setStyleSheet(f"color: {c['pass']}; font-size: 11px;")
                     self.status_left.setText("Ready — cameras open")
@@ -3180,9 +3378,15 @@ if HAS_PYQT6:
             if meta.get("salary_code"):
                 bits.append(f"SALARY: {meta['salary_code']}")
             if bits:
-                self.header_manifold_badge.setText("  ·  ".join(bits))
+                full_txt = "  ·  ".join(bits)
+                self._full_header_manifold_text = full_txt
+                self.header_manifold_badge.setToolTip(full_txt)
+                self._apply_elided_header_badge()
                 self.header_manifold_badge.show()
             else:
+                self._full_header_manifold_text = ""
+                self.header_manifold_badge.setText("")
+                self.header_manifold_badge.setToolTip("")
                 self.header_manifold_badge.hide()
 
             mode = (self.selected_mode or "").strip()
@@ -3194,6 +3398,21 @@ if HAS_PYQT6:
                 self.header_mode_badge.show()
             else:
                 self.header_mode_badge.hide()
+
+        def _apply_elided_header_badge(self) -> None:
+            full_txt = getattr(self, "_full_header_manifold_text", "")
+            if not full_txt:
+                return
+            win_w = max(self.width(), 1100)
+            # Reserve ~560px for brand title, mode pill, status pill, Light/Dark segmented switch, and clock
+            max_px = max(240, win_w - 560)
+            fm = QFontMetrics(self.header_manifold_badge.font())
+            if fm.horizontalAdvance(full_txt) > max_px:
+                self.header_manifold_badge.setText(
+                    fm.elidedText(full_txt, Qt.TextElideMode.ElideRight, max_px)
+                )
+            else:
+                self.header_manifold_badge.setText(full_txt)
 
         def _on_stack_page_changed(self, index: int) -> None:
             self._update_step_bar(index)
@@ -3211,6 +3430,7 @@ if HAS_PYQT6:
 
         def resizeEvent(self, event) -> None:
             super().resizeEvent(event)
+            self._apply_elided_header_badge()
             if self._busy_overlay is not None and self.centralWidget() is not None:
                 self._busy_overlay.setGeometry(self.centralWidget().rect())
 
@@ -3269,8 +3489,8 @@ if HAS_PYQT6:
             labels = manifold_labels(cdir)
             m = self.selected_manifold or load_last_manifold(cdir, labels)
             self.selected_manifold = m
-            if not self.selected_mode:
-                self.selected_mode = self.mode_page._selected_mode
+            # Always sync with the mode radio currently selected on Page 0
+            self.selected_mode = self.mode_page._selected_mode
             self._prep_back_target = 2 if self.selected_mode == "custom" else 1
             self.manifold_page.set_manifold_items(labels, m)
             self.manual_setup_page.set_manifold_items(labels, m)
@@ -3330,6 +3550,65 @@ if HAS_PYQT6:
             dlg.exec()
             if dlg.created_label:
                 self.refresh_manifold_labels(dlg.created_label)
+
+        def _on_rename_manifold(self, label: str) -> None:
+            target = (label or "").strip()
+            if not target:
+                return
+            if self._inspection_running or self._workers_live():
+                QMessageBox.warning(self, "Rename manifold", "Stop live inspection before renaming a manifold.")
+                return
+            if target.upper() == "DALIA":
+                QMessageBox.information(self, "Rename manifold", "The shipped 'DALIA' manifold cannot be renamed.")
+                return
+            new_name, ok = QInputDialog.getText(
+                self,
+                "Rename manifold",
+                f"New display name for '{target}':",
+                text=target,
+            )
+            if not ok:
+                return
+            new_clean = str(new_name or "").strip()
+            if not new_clean or new_clean == target:
+                return
+            cdir = self.config_dir or os.path.join(self.project_root, "config")
+            renamed_ok, err = rename_manifold_entry(cdir, target, new_clean)
+            if not renamed_ok:
+                QMessageBox.warning(self, "Rename manifold", err)
+                return
+            self.refresh_manifold_labels(new_clean)
+
+        def _on_delete_manifold(self, label: str) -> None:
+            target = (label or "").strip()
+            if not target:
+                return
+            if self._inspection_running or self._workers_live():
+                QMessageBox.warning(self, "Delete manifold", "Stop live inspection before deleting a manifold.")
+                return
+            if target.upper() == "DALIA":
+                QMessageBox.information(self, "Delete manifold", "The shipped 'DALIA' manifold cannot be deleted.")
+                return
+            cdir = self.config_dir or os.path.join(self.project_root, "config")
+            folder = manifold_folder_for_label(target, cdir) or ""
+            ans = QMessageBox.question(
+                self,
+                "Delete manifold",
+                f"Delete manifold '{target}'?\n\n"
+                f"This removes '{target}' from the manifold registry and deletes config/{folder}/ from disk.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+            deleted_ok, err = delete_manifold_entry(cdir, target, remove_files=True)
+            if not deleted_ok:
+                QMessageBox.warning(self, "Delete manifold", err)
+                return
+            if err:
+                QMessageBox.information(self, "Delete manifold", err)
+            fallback = load_last_manifold(cdir, manifold_labels(cdir))
+            self.refresh_manifold_labels(fallback)
 
         def _on_active_manifold_preview_changed(self, manifold: str) -> None:
             m = (manifold or "").strip()
@@ -4048,10 +4327,14 @@ if HAS_PYQT6:
             self.btn_start.setEnabled(False)
             self.btn_stop.setEnabled(False)
             self.btn_pause.setEnabled(False)
+            self.btn_pause.show()
             self.btn_resume.setEnabled(False)
+            self.btn_resume.hide()
             self.btn_override.setEnabled(False)
+            self._header_pill_state = "stopped"
             self.state_lbl.setText("Stopped")
             self.header_status.setText("Stopped")
+            self.header_status.setStyleSheet(_status_pill_qss("stopped"))
             self._refresh_start_page_status()
 
         def _on_return_to_start(self) -> None:
@@ -4103,6 +4386,19 @@ if HAS_PYQT6:
                 self._handshake_active = False
                 if self._busy_overlay is not None:
                     self._busy_overlay.clear()
+            elif self._inspection_running:
+                box = QMessageBox(self)
+                box.setWindowTitle("Inspection in progress")
+                box.setText("An inspection is currently running. Stop inspection and quit?")
+                box.setInformativeText("Current step progress will end and all USB cameras will be closed.")
+                stay = box.addButton("Continue inspection", QMessageBox.ButtonRole.RejectRole)
+                quit_btn = box.addButton("Stop and quit", QMessageBox.ButtonRole.AcceptRole)
+                box.setDefaultButton(stay)
+                box.exec()
+                if box.clickedButton() != quit_btn:
+                    event.ignore()
+                    return
+                self._on_stop()
 
             self.shutdown_requested = True
             for loop in (getattr(self, "_setup_event_loop", None), getattr(self, "_inspect_event_loop", None)):
@@ -4118,7 +4414,11 @@ if HAS_PYQT6:
                 self._current_step_index = step_index
                 self.step_list.set_active(step_index)
                 step = self._guided_sequence[step_index]
-                self.instruction_panel.show_step(step, total)
+                self.instruction_panel.show_step(
+                    step,
+                    total,
+                    allow_manual_actions=bool(self._inspection_running and not self._paused),
+                )
                 self.progress_bar.setValue(step_index)
                 # Prev only after step 1; Next is disabled while running (every step must be tested/overridden).
                 self.instruction_panel.btn_prev_step.setEnabled(step_index > 0)
@@ -4250,14 +4550,16 @@ if HAS_PYQT6:
             self._session_records.append(dict(result))
             res = result.get("result", "")
             if res == "FAIL":
+                self._header_pill_state = "fail"
                 self.header_status.setText("Fail detected")
                 self.header_status.setStyleSheet(_status_pill_qss("fail"))
             elif res == "PASS":
+                self._header_pill_state = "running"
                 self.header_status.setText("Running")
                 self.header_status.setStyleSheet(_status_pill_qss("running"))
 
-        def update_detected_state(self, detected: List[str]) -> None:  # noqa: ARG002
-            pass
+        def update_detected_state(self, detected: List[str]) -> None:
+            self.instruction_panel.set_detected_outputs(detected)
 
         def update_monitoring(self, monitoring: List[Dict[str, Any]]) -> None:  # noqa: ARG002
             pass
@@ -4314,8 +4616,11 @@ if HAS_PYQT6:
             self.btn_start.setEnabled(False)
             self.btn_stop.setEnabled(True)
             self.btn_pause.setEnabled(True)
+            self.btn_pause.show()
             self.btn_resume.setEnabled(False)
+            self.btn_resume.hide()
             self.btn_override.setEnabled(True)
+            self._header_pill_state = "running"
             self.state_lbl.setText("Running")
             self.header_status.setText("Running")
             self.header_status.setStyleSheet(_status_pill_qss("running"))
@@ -4424,6 +4729,21 @@ if HAS_PYQT6:
                 self._layout_cameras()
             self._tell_workers_highlights({}, {})
 
+        def _on_stop_clicked(self) -> None:
+            if self._inspection_running:
+                done = len(self._step_verdicts)
+                total = len(self._guided_sequence or [])
+                ans = QMessageBox.question(
+                    self,
+                    "Stop inspection",
+                    f"Stop the active inspection ({done} of {total} step(s) completed)?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if ans != QMessageBox.StandardButton.Yes:
+                    return
+            self._on_stop()
+
         def _on_stop(self) -> None:
             self._inspection_running = False
             self._paused = False
@@ -4437,32 +4757,72 @@ if HAS_PYQT6:
             self.btn_start.setEnabled(self._cameras_ready)
             self.btn_stop.setEnabled(False)
             self.btn_pause.setEnabled(False)
+            self.btn_pause.show()
             self.btn_resume.setEnabled(False)
+            self.btn_resume.hide()
             self.btn_override.setEnabled(False)
+            self._header_pill_state = "stopped"
             self.state_lbl.setText("Stopped")
             self.header_status.setText("Stopped")
             self.header_status.setStyleSheet(_status_pill_qss("stopped"))
             self._update_status_bar()
 
+        def on_sequence_complete(self) -> None:
+            """Transition dashboard chrome cleanly when all guided steps finish."""
+            self._inspection_running = False
+            self._paused = False
+            self.dismiss_manual_check()
+            self._clear_hole_highlights()
+            if self._guided_sequence:
+                self.instruction_panel.btn_next_step.setEnabled(
+                    self._current_step_index < len(self._guided_sequence) - 1
+                )
+            self.btn_start.setEnabled(self._cameras_ready)
+            self.btn_stop.setEnabled(False)
+            self.btn_pause.setEnabled(False)
+            self.btn_pause.show()
+            self.btn_resume.setEnabled(False)
+            self.btn_resume.hide()
+            self.btn_override.setEnabled(False)
+            has_issues = any(not v for v in self._step_verdicts.values()) or self.untested_count() > 0
+            self._header_pill_state = "fail" if has_issues else "complete"
+            self.state_lbl.setText("Complete")
+            self.header_status.setText("Complete — check failures" if has_issues else "Complete")
+            self.header_status.setStyleSheet(_status_pill_qss("fail" if has_issues else "running"))
+            self._update_status_bar()
+
         def _on_pause(self) -> None:
             self._paused = True
+            self.instruction_panel.reveal_manual_actions(False)
             self.sig_pause.emit()
             self.btn_pause.setEnabled(False)
+            self.btn_pause.hide()
             self.btn_resume.setEnabled(True)
+            self.btn_resume.show()
             self.btn_override.setEnabled(False)
+            self._header_pill_state = "paused"
             self.state_lbl.setText("Paused")
             self.header_status.setText("Paused")
             self.header_status.setStyleSheet(_status_pill_qss("paused"))
+            self._update_status_bar()
 
         def _on_resume(self) -> None:
             self._paused = False
+            if self._guided_sequence and 0 <= self._current_step_index < len(self._guided_sequence):
+                cur_step = self._guided_sequence[self._current_step_index]
+                if str(cur_step.get("execution") or "auto") == "manual" and not self._manual_latched:
+                    self.instruction_panel.reveal_manual_actions(True)
             self.sig_resume.emit()
             self.btn_pause.setEnabled(True)
+            self.btn_pause.show()
             self.btn_resume.setEnabled(False)
+            self.btn_resume.hide()
             self.btn_override.setEnabled(True)
+            self._header_pill_state = "running"
             self.state_lbl.setText("Running")
             self.header_status.setText("Running")
             self.header_status.setStyleSheet(_status_pill_qss("running"))
+            self._update_status_bar()
 
         def _on_override(self) -> None:
             if not self._rule_ids or self._paused:

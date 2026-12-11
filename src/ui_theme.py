@@ -267,6 +267,10 @@ QLabel#stepSep {{
 }}
 
 /* ── Edge-to-Edge Split Panes ── */
+QFrame#hairlineDivider {{
+    background-color: {c["border"]};
+    border: none;
+}}
 QFrame#leftPane {{
     background-color: {c["main"]};
     border: none;

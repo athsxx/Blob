@@ -605,17 +605,20 @@ def main():
             def _finish_all_steps():
                 step_timer.stop()
                 engine.stop()
-                if hasattr(dashboard, "dismiss_manual_check"):
-                    dashboard.dismiss_manual_check()
-                if hasattr(dashboard, "_clear_hole_highlights"):
-                    dashboard._clear_hole_highlights()
-                if hasattr(dashboard, "btn_start"):
-                    dashboard.btn_start.setEnabled(getattr(dashboard, "_cameras_ready", True))
-                    dashboard.btn_stop.setEnabled(False)
-                    dashboard.btn_pause.setEnabled(False)
-                    dashboard.btn_resume.setEnabled(False)
-                    dashboard.btn_override.setEnabled(False)
-                    dashboard.state_lbl.setText("Complete")
+                if hasattr(dashboard, "on_sequence_complete"):
+                    dashboard.on_sequence_complete()
+                else:
+                    if hasattr(dashboard, "dismiss_manual_check"):
+                        dashboard.dismiss_manual_check()
+                    if hasattr(dashboard, "_clear_hole_highlights"):
+                        dashboard._clear_hole_highlights()
+                    if hasattr(dashboard, "btn_start"):
+                        dashboard.btn_start.setEnabled(getattr(dashboard, "_cameras_ready", True))
+                        dashboard.btn_stop.setEnabled(False)
+                        dashboard.btn_pause.setEnabled(False)
+                        dashboard.btn_resume.setEnabled(False)
+                        dashboard.btn_override.setEnabled(False)
+                        dashboard.state_lbl.setText("Complete")
                 if hasattr(dashboard.instruction_panel, "set_sequence_complete"):
                     passed_n, failed_n = dashboard.instruction_panel.set_sequence_complete(
                         len(engine._guided_sequence or [])

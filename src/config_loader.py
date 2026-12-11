@@ -67,6 +67,117 @@ def manifold_folder_for_label(manifold_label: str, config_dir: str) -> Optional[
     return None
 
 
+def rename_manifold_entry(config_dir: str, old_label: str, new_label: str) -> Tuple[bool, str]:
+    """
+    Rename a manifold's display label in manifolds_registry.json and last_session.json
+    while preserving its config/<folder>/ directory untouched.
+    Shipped 'DALIA' is protected from renaming.
+    """
+    old_clean = str(old_label or "").strip()
+    new_clean = str(new_label or "").strip()
+    if not old_clean:
+        return False, "Select a manifold to rename."
+    if old_clean.upper() == "DALIA":
+        return False, "The shipped 'DALIA' manifold cannot be renamed."
+    if not new_clean:
+        return False, "Enter a non-empty manifold name."
+    if new_clean == old_clean:
+        return True, ""
+
+    entries = load_manifold_registry_entries(config_dir)
+    target_idx = -1
+    for idx, entry in enumerate(entries):
+        lbl = str(entry.get("label", "")).strip()
+        if lbl == old_clean:
+            target_idx = idx
+        elif lbl.lower() == new_clean.lower():
+            return False, f"A manifold named '{lbl}' already exists."
+    if target_idx < 0:
+        return False, f"Manifold '{old_clean}' was not found in the registry."
+
+    entries[target_idx] = dict(entries[target_idx], label=new_clean)
+    save_manifold_registry_entries(config_dir, entries)
+
+    session = load_last_session(config_dir)
+    updates: Dict[str, Any] = {}
+    if str(session.get("manifold") or "").strip() == old_clean:
+        updates["manifold"] = new_clean
+    completed = session.get("completed_manifolds")
+    if isinstance(completed, list) and old_clean in completed:
+        updates["completed_manifolds"] = [new_clean if x == old_clean else x for x in completed]
+    if updates:
+        save_last_session(config_dir, **updates)
+    return True, ""
+
+
+def delete_manifold_entry(
+    config_dir: str, label: str, remove_files: bool = True
+) -> Tuple[bool, str]:
+    """
+    Delete a custom manifold from manifolds_registry.json, update last_session.json,
+    and optionally remove its config/<folder>/ directory (only if unshared and strictly
+    inside config_dir). Shipped 'DALIA' and the last remaining manifold cannot be deleted.
+    """
+    import shutil
+
+    clean = str(label or "").strip()
+    if not clean:
+        return False, "Select a manifold to delete."
+    if clean.upper() == "DALIA":
+        return False, "The shipped 'DALIA' manifold is protected and cannot be deleted."
+
+    entries = load_manifold_registry_entries(config_dir)
+    if len(entries) <= 1:
+        return False, "Cannot delete the last remaining manifold."
+
+    removed_entry: Optional[Dict[str, Any]] = None
+    remaining: List[Dict[str, Any]] = []
+    for entry in entries:
+        if removed_entry is None and str(entry.get("label", "")).strip() == clean:
+            removed_entry = entry
+        else:
+            remaining.append(entry)
+    if removed_entry is None:
+        return False, f"Manifold '{clean}' was not found in the registry."
+
+    folder = str(removed_entry.get("folder") or "").strip()
+    save_manifold_registry_entries(config_dir, remaining)
+
+    # Clean up last_session.json references
+    session = load_last_session(config_dir)
+    updates: Dict[str, Any] = {}
+    rem_labels = [str(e.get("label", "")).strip() for e in remaining if e.get("label")]
+    fallback_label = "DALIA" if "DALIA" in rem_labels else (rem_labels[0] if rem_labels else "DALIA")
+    if str(session.get("manifold") or "").strip() == clean:
+        updates["manifold"] = fallback_label
+    completed = session.get("completed_manifolds")
+    if isinstance(completed, list):
+        drop_keys = {clean}
+        if folder and not any(str(e.get("folder") or "").strip() == folder for e in remaining):
+            drop_keys.add(folder)
+        new_completed = [x for x in completed if x not in drop_keys]
+        if new_completed != completed:
+            updates["completed_manifolds"] = new_completed
+            updates["setup_complete"] = bool(new_completed)
+    if updates:
+        save_last_session(config_dir, **updates)
+
+    # Safely remove config/<folder>/ only if no other entry points to it and it is inside config_dir
+    if remove_files and folder and folder.upper() != "DALIA" and folder.lower() != "template":
+        still_shared = any(
+            str(e.get("folder") or "").strip().lower() == folder.lower() for e in remaining
+        )
+        if not still_shared:
+            abs_cfg = os.path.abspath(config_dir)
+            abs_target = os.path.abspath(os.path.join(abs_cfg, folder))
+            if os.path.dirname(abs_target) == abs_cfg and os.path.isdir(abs_target):
+                try:
+                    shutil.rmtree(abs_target)
+                except OSError as exc:
+                    return True, f"Removed from registry, but could not delete folder '{folder}': {exc}"
+    return True, ""
+
+
 def list_config_subdirs_with_rules(config_dir: str) -> List[str]:
     """Folder names under config_dir that contain connectivity_rules.json (for copy template)."""
     out: List[str] = []
