@@ -54,6 +54,7 @@ def scan_cameras(
     width: int = 1280,
     height: int = 800,
     fps: float = 5,
+    stop_check: Optional[Callable[[], bool]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Sequentially open USB indices 0..max_index, grab one warmed snapshot, release.
@@ -74,6 +75,8 @@ def scan_cameras(
 
     try:
         for i in range(max_index + 1):
+            if stop_check is not None and stop_check():
+                break
             if progress:
                 progress(f"Opening USB index {i}…")
             cap = None
@@ -202,9 +205,11 @@ def persist_assignments(
                     disabled.append(face)
                 cam["enabled"] = False
 
-        with open(cameras_path, "w", encoding="utf-8") as f:
+        tmp_cam_path = cameras_path + ".tmp"
+        with open(tmp_cam_path, "w", encoding="utf-8") as f:
             json.dump(cam_data, f, indent=2)
             f.write("\n")
+        os.replace(tmp_cam_path, cameras_path)
 
     return {
         "port_map_path": os.path.join(config_dir, "camera_port_map.json"),

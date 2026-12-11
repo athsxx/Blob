@@ -40,6 +40,10 @@ class _FaceAssignScanThread(QThread):
         super().__init__(parent)
         self._max_index = max_index
         self._config_dir = config_dir
+        self._stop_requested = False
+
+    def request_stop(self) -> None:
+        self._stop_requested = True
 
     def run(self) -> None:
         try:
@@ -53,11 +57,17 @@ class _FaceAssignScanThread(QThread):
                 width=int(profile.get("width") or 1280),
                 height=int(profile.get("height") or 800),
                 fps=float(profile.get("fps") or 5),
+                stop_check=lambda: self._stop_requested,
             )
+            if self._stop_requested:
+                return
             attach_port_paths(found)
+            if self._stop_requested:
+                return
             self.scan_done.emit(found)
         except Exception as exc:
-            self.scan_failed.emit(str(exc))
+            if not self._stop_requested:
+                self.scan_failed.emit(str(exc))
 
 
 def _bgr_to_pixmap(frame, max_width: int = 280) -> QPixmap:
@@ -248,7 +258,40 @@ class FaceAssignWizardDialog(QDialog):
         combo.addItem("Skip (not used)", userData="")
         for face in valid_faces:
             combo.addItem(f"Face {face}", userData=face)
-        if i < len(valid_faces):
+        # Pre-select existing camera_port_map.json assignment by port_path or usb_index_last_seen
+        preselected = False
+        try:
+            from camera_indexer import load_port_map
+
+            existing_map = load_port_map(self.config_dir) or []
+            cam_idx = int(cam["index"])
+            matched_face = None
+            if path and not path.startswith("UNKNOWN_PORT_"):
+                matched_face = next(
+                    (
+                        str(e.get("face", "")).upper()
+                        for e in existing_map
+                        if str(e.get("port_path") or "") == path
+                    ),
+                    None,
+                )
+            if not matched_face:
+                matched_face = next(
+                    (
+                        str(e.get("face", "")).upper()
+                        for e in existing_map
+                        if e.get("usb_index_last_seen") == cam_idx or e.get("usb_index") == cam_idx
+                    ),
+                    None,
+                )
+            if matched_face:
+                f_idx = combo.findData(matched_face)
+                if f_idx >= 0:
+                    combo.setCurrentIndex(f_idx)
+                    preselected = True
+        except Exception:
+            pass
+        if not preselected and i < len(valid_faces):
             combo.setCurrentIndex(i + 1)
         self._face_combo[int(cam["index"])] = combo
         tl.addWidget(combo)
@@ -303,6 +346,21 @@ class FaceAssignWizardDialog(QDialog):
             "Restart the application (or continue setup) so workers use this mapping.",
         )
         self.accept()
+
+    def _stop_scan_thread(self) -> None:
+        th = self._scan_thread
+        if th is not None and th.isRunning():
+            th.request_stop()
+            th.wait(4000)
+        self._scan_thread = None
+
+    def reject(self) -> None:
+        self._stop_scan_thread()
+        super().reject()
+
+    def closeEvent(self, event) -> None:
+        self._stop_scan_thread()
+        super().closeEvent(event)
 
 
 class CalibrateRoiDialog(QDialog):
@@ -401,4 +459,19 @@ class CalibrateRoiDialog(QDialog):
             "This opens a second camera capture — only use it after fully quitting the inspection app.",
         )
         self.accept()
+
+    def _stop_scan_thread(self) -> None:
+        th = self._scan_thread
+        if th is not None and th.isRunning():
+            th.request_stop()
+            th.wait(4000)
+        self._scan_thread = None
+
+    def reject(self) -> None:
+        self._stop_scan_thread()
+        super().reject()
+
+    def closeEvent(self, event) -> None:
+        self._stop_scan_thread()
+        super().closeEvent(event)
 

@@ -894,6 +894,11 @@ def main():
                 if dashboard and hasattr(dashboard, "load_guided_sequence"):
                     dashboard.load_guided_sequence(rebuilt)
                 dashboard.set_rule_ids(engine.get_all_rule_ids())
+                for _q in (comm_queues or {}).values():
+                    try:
+                        _q.put_nowait({"action": "reload_rois"})
+                    except Exception:
+                        pass
                 print(
                     f"[Main] Reloaded {len(engine.rules)} hole connections "
                     f"({len(rebuilt)} guided steps). Cameras were not restarted."

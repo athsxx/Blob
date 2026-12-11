@@ -291,31 +291,28 @@ def normalize_output_face(raw: Any) -> str:
     if compact in OUTPUT_FACE_CHOICES or compact in VALID_FACES:
         return compact
     if " OR " in f" {compact} " or "/OR/" in compact.replace(" ", ""):
-        letters = [ch for ch in compact if ch in VALID_FACES]
-        if len(letters) >= 2:
-            return f"{letters[0]}_OR_{letters[1]}"
+        parts = [p.strip() for p in re.split(r"\s+OR\s+|/OR/", compact) if p.strip()]
+        if len(parts) >= 2 and all(len(p) == 1 and p in VALID_FACES for p in parts):
+            dedup = list(dict.fromkeys(parts))
+            return dedup[0] if len(dedup) == 1 else "_OR_".join(dedup)
+        return compact.replace("-", "_").replace("/", "_").replace(" ", "_")
     sep = compact.replace(" ", "").replace("/", "-").replace("_OR_", "-")
     if "-" in sep:
-        letters = [p for p in sep.split("-") if p in VALID_FACES]
-        if len(letters) == 1:
-            return letters[0]
-        if len(letters) >= 2:
-            if letters[0] == letters[1]:
-                return letters[0]
-            pair = _FACE_PAIR.get(frozenset(letters[:2]))
+        parts = [p for p in sep.split("-") if p]
+        if not parts or any(len(p) != 1 or p not in VALID_FACES for p in parts):
+            return compact.replace("-", "_").replace("/", "_").replace(" ", "_")
+        dedup = list(dict.fromkeys(parts))
+        if len(dedup) == 1:
+            return dedup[0]
+        if len(dedup) == 2:
+            pair = _FACE_PAIR.get(frozenset(dedup))
             if pair:
                 return pair
-            ordered = sorted(letters[:2])
-            known = f"{ordered[0]}_{ordered[1]}"
-            or_form = f"{letters[0]}_OR_{letters[1]}"
-            if known in OUTPUT_FACE_CHOICES:
-                return known
-            if or_form in OUTPUT_FACE_CHOICES:
-                return or_form
-            return known
-    letters = [ch for ch in compact if ch in VALID_FACES]
-    if len(letters) == 1:
-        return letters[0]
+            ordered = sorted(dedup)
+            return f"{ordered[0]}_{ordered[1]}"
+        return "_".join(sorted(dedup))
+    if len(compact) == 1 and compact in VALID_FACES:
+        return compact
     parsed = parse_face_to_faces(compact.replace("-", "_").replace("/", "_"))
     if parsed:
         if compact.replace(" ", "") in OUTPUT_FACE_CHOICES:
@@ -655,15 +652,18 @@ def map_roi_name_to_sheet(old: str, sheet_names: Sequence[str]) -> Optional[str]
     old_tokens = _hole_tokens(old)
     if not old_tokens:
         return None
-    subset_hits = [n for n in names if old_tokens <= _hole_tokens(n)]
-    if len(subset_hits) == 1:
-        return subset_hits[0]
+    # Exact token-set match only (never subset-match e.g. {"A1"} <= {"A1", "COUNTER"}!)
+    equal_hits = [n for n in names if _hole_tokens(n) == old_tokens]
+    if len(equal_hits) == 1:
+        return equal_hits[0]
     return None
 
 
 def _align_circles_for_face(
     circles: Sequence[Dict[str, Any]],
     sheet_names: Sequence[str],
+    *,
+    drop_unmatched: bool = True,
 ) -> Tuple[List[Dict[str, Any]], List[Tuple[str, str]], List[str]]:
     sheet = [n for n in dict.fromkeys(str(s).strip() for s in sheet_names) if n]
     taken: Set[str] = set()
@@ -685,8 +685,11 @@ def _align_circles_for_face(
         name = str(circle.get("name") or circle.get("hole_id") or "").strip()
         target = map_roi_name_to_sheet(name, remaining)
         if not target or target in taken:
-            if name:
-                dropped.append(name)
+            if drop_unmatched:
+                if name:
+                    dropped.append(name)
+            else:
+                kept.append(dict(circle))
             continue
         circle["name"] = target
         if "hole_id" in circle:
@@ -703,6 +706,8 @@ def plan_roi_alignment(
     config_dir: str,
     folder: str,
     rules: Sequence[Dict[str, Any]],
+    *,
+    drop_unmatched: bool = True,
 ) -> RoiAlignPlan:
     from config_loader import face_roi_basename
 
@@ -722,7 +727,9 @@ def plan_roi_alignment(
         circles = data.get("circles") or []
         if not isinstance(circles, list):
             circles = []
-        kept, renamed, dropped = _align_circles_for_face(circles, sheet)
+        kept, renamed, dropped = _align_circles_for_face(
+            circles, sheet, drop_unmatched=drop_unmatched
+        )
         payload = dict(data)
         payload["circles"] = kept
         plan.writes.append((os.path.abspath(path), payload))
@@ -738,10 +745,15 @@ def plan_roi_alignment(
     return plan
 
 
-def apply_roi_alignment(plan: RoiAlignPlan) -> None:
+def apply_roi_alignment(plan: RoiAlignPlan, backup: bool = True) -> None:
     for path, payload in plan.writes or []:
         directory = os.path.dirname(path)
         os.makedirs(directory, exist_ok=True)
+        if backup and os.path.isfile(path):
+            try:
+                shutil.copy2(path, path + ".bak")
+            except OSError:
+                pass
         fd, tmp = tempfile.mkstemp(prefix="rois_", suffix=".json", dir=directory)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -989,10 +1001,58 @@ def save_rules_atomic(
 def load_rules_file(path: str) -> List[Dict[str, Any]]:
     if not os.path.isfile(path):
         return []
-    with open(path, "r", encoding="utf-8") as f:
-        data = json.load(f)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return []
+    if not isinstance(data, dict):
+        return []
     rules = data.get("rules") or []
     return list(rules) if isinstance(rules, list) else []
+
+
+def preserve_rule_attributes(
+    previous: Sequence[Dict[str, Any]],
+    incoming: Sequence[Dict[str, Any]],
+    *,
+    preserve_logic: bool = True,
+    preserve_mandatory: bool = True,
+    apply_legacy_aliases: bool = True,
+) -> List[Dict[str, Any]]:
+    """Carry forward mandatory=False, logic='OR', timing, and rule_id from previous rules."""
+    prev_by_input: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for raw in previous or []:
+        if not isinstance(raw, dict):
+            continue
+        canon = canonical_rule(raw, apply_legacy_aliases=apply_legacy_aliases)
+        in_key = (canon["input"]["face"], canonical_hole_key(canon["input"]["hole_id"]))
+        if in_key[0] and in_key[1] and in_key not in prev_by_input:
+            prev_by_input[in_key] = canon
+
+    merged: List[Dict[str, Any]] = []
+    for raw in incoming or []:
+        canon = canonical_rule(raw, apply_legacy_aliases=apply_legacy_aliases)
+        in_key = (canon["input"]["face"], canonical_hole_key(canon["input"]["hole_id"]))
+        old = prev_by_input.get(in_key)
+        if old:
+            if old.get("rule_id"):
+                canon["rule_id"] = old["rule_id"]
+            if old.get("timing"):
+                canon["timing"] = dict(old["timing"])
+            if preserve_logic and old.get("logic") in {"AND", "OR"}:
+                canon["logic"] = old["logic"]
+            if preserve_mandatory:
+                old_mand = {
+                    (o["face"], canonical_hole_key(o["hole_id"])): bool(o.get("mandatory", True))
+                    for o in (old.get("expected_outputs") or [])
+                }
+                for out in canon["expected_outputs"]:
+                    okey = (out["face"], canonical_hole_key(out["hole_id"]))
+                    if okey in old_mand:
+                        out["mandatory"] = old_mand[okey]
+        merged.append(canon)
+    return merged
 
 
 def _norm_header(text: Any) -> str:
@@ -1176,9 +1236,26 @@ def _find_header_row(rows: Sequence[Sequence[Any]]) -> Tuple[int, List[str]]:
 
 
 def parse_csv_file(path: str, apply_legacy_aliases: bool = True) -> SpreadsheetParse:
-    with open(path, "r", encoding="utf-8-sig", newline="") as f:
-        reader = csv.reader(f)
-        rows = [list(r) for r in reader]
+    rows: List[List[str]] = []
+    read_err: Optional[str] = None
+    for enc in ("utf-8-sig", "cp1252", "latin-1"):
+        try:
+            with open(path, "r", encoding=enc, newline="") as f:
+                reader = csv.reader(f)
+                rows = [list(r) for r in reader]
+            read_err = None
+            break
+        except UnicodeDecodeError as exc:
+            read_err = str(exc)
+            continue
+        except OSError as exc:
+            parsed = SpreadsheetParse()
+            parsed.errors.append(f"Could not read CSV file: {exc}")
+            return parsed
+    if read_err is not None:
+        parsed = SpreadsheetParse()
+        parsed.errors.append(f"Could not decode CSV file: {read_err}")
+        return parsed
     if not rows:
         parsed = SpreadsheetParse()
         parsed.errors.append("Spreadsheet is empty.")
@@ -1199,7 +1276,12 @@ def parse_xlsx_file(path: str, apply_legacy_aliases: bool = True) -> Spreadsheet
         )
         parsed.errors.append(str(exc))
         return parsed
-    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    try:
+        wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    except Exception as exc:
+        parsed = SpreadsheetParse()
+        parsed.errors.append(f"Could not open Excel workbook: {exc}")
+        return parsed
     sheet = None
     for name in wb.sheetnames:
         if name.strip().lower() in {

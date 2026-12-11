@@ -301,8 +301,11 @@ def save_port_map(config_dir: str, entries: List[Dict[str, Any]]) -> None:
         ),
         "entries": entries,
     }
-    with open(path, "w", encoding="utf-8") as f:
+    tmp_path = path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
+        f.write("\n")
+    os.replace(tmp_path, path)
 
 
 def check_port_map_exists(config_dir: str) -> bool:

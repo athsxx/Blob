@@ -3304,6 +3304,7 @@ if HAS_PYQT6:
 
         def _on_manual_open_setup(self, manifold: str) -> None:
             self.selected_manifold = manifold
+            self.custom_rule_id = self.manual_setup_page.get_rule_id()
             self.operator_metadata = self.manual_setup_page.get_operator_metadata()
             self.manifold_page.set_operator_metadata(self.operator_metadata)
             self._prep_back_target = 2
@@ -3369,6 +3370,16 @@ if HAS_PYQT6:
             if not m:
                 QMessageBox.warning(self, "Manifold", "Select a manifold before continuing to live inspection.")
                 return
+            if self.selected_mode == "custom" and not self.custom_rule_id:
+                self.custom_rule_id = self.manual_setup_page.get_rule_id()
+                if not self.custom_rule_id:
+                    QMessageBox.warning(
+                        self,
+                        "Select inspection rule",
+                        "Select an inspection rule on the Manual check page before opening live view.",
+                    )
+                    self.stacked_widget.setCurrentIndex(2)
+                    return
             meta = self.operator_metadata or {}
             missing_meta = [
                 lbl

@@ -77,9 +77,15 @@ def parse_face_to_faces(face: str) -> List[str]:
     # Single face letter
     if len(face) == 1 and face in VALID_FACES:
         return [face]
-    # Compound: split on underscore, keep only single-letter face tokens
-    tokens = face.replace("_OR_", "_").split("_")
-    return [t for t in tokens if len(t) == 1 and t in VALID_FACES]
+    # Compound: split on underscore; reject the entire face if ANY non-empty token is invalid
+    tokens = [t for t in face.replace("_OR_", "_").split("_") if t]
+    if not tokens or any(len(t) != 1 or t not in VALID_FACES for t in tokens):
+        return []
+    out: List[str] = []
+    for t in tokens:
+        if t not in out:
+            out.append(t)
+    return out
 
 
 class InspectionResult(Enum):

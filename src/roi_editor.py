@@ -372,6 +372,7 @@ class RoiCanvas(QWidget):
     """Freeze canvas: cursor-centric zoom/pan, 3-mode labels, placement lightbox, raw metal peek."""
 
     edited = pyqtSignal()
+    geometry_modified = pyqtSignal()
     holes_changed = pyqtSignal()
     recapture_requested = pyqtSignal()
     add_at_cursor = pyqtSignal(float, float)
@@ -1060,6 +1061,7 @@ class RoiCanvas(QWidget):
             self.place_name = None
             self.unsetCursor()
             self.holes_changed.emit()
+            self.geometry_modified.emit()
             self.edited.emit()
             self.update()
             return
@@ -1099,6 +1101,7 @@ class RoiCanvas(QWidget):
             cx, cy = self._clamp_xy(x - self._grab[0], y - self._grab[1])
             e["cx"] = cx
             e["cy"] = cy
+            self.geometry_modified.emit()
             self.edited.emit()
             self.update()
             return
@@ -1141,6 +1144,7 @@ class RoiCanvas(QWidget):
         if e is None:
             return
         e[axis] = max(MIN_AXIS, float(e[axis]) + delta)
+        self.geometry_modified.emit()
         self.edited.emit()
         self.update()
 
@@ -1149,6 +1153,7 @@ class RoiCanvas(QWidget):
         if e is None:
             return
         e["angle"] = (float(e.get("angle", 0) or 0) + delta) % 360.0
+        self.geometry_modified.emit()
         self.edited.emit()
         self.update()
 
@@ -1157,6 +1162,7 @@ class RoiCanvas(QWidget):
         if e is None:
             return
         e["cx"], e["cy"] = self._clamp_xy(float(e["cx"]) + dx, float(e["cy"]) + dy)
+        self.geometry_modified.emit()
         self.edited.emit()
         self.update()
 
@@ -1167,6 +1173,7 @@ class RoiCanvas(QWidget):
         self.selected = -1
         self.hovered = -1
         self.holes_changed.emit()
+        self.geometry_modified.emit()
         self.edited.emit()
         self.update()
 
@@ -1229,10 +1236,17 @@ class RoiCanvas(QWidget):
             self._delete_selected()
         elif key == Qt.Key.Key_Space:
             self.recapture_requested.emit()
-        elif key == Qt.Key.Key_Escape and self.place_name:
-            self.place_name = None
-            self.unsetCursor()
-            self.update()
+        elif key == Qt.Key.Key_Escape:
+            if self.place_name:
+                self.place_name = None
+                self.unsetCursor()
+                self.update()
+            elif self.selected >= 0:
+                self.selected = -1
+                self.edited.emit()
+                self.update()
+            event.accept()
+            return
         else:
             super().keyPressEvent(event)
             return
@@ -1301,6 +1315,8 @@ class RoiEditorDialog(QDialog):
         self._busy_flag = False
         self._syncing_spins = False
         self._syncing_list = False
+        self._loaded_face: Optional[str] = None
+        self._dirty: bool = False
         self._last_frame: Optional[np.ndarray] = None
         self._frame_size = (1280, 800)
         self._subdir = manifold_data_subdirectory(manifold, config_dir)
@@ -1428,6 +1444,7 @@ class RoiEditorDialog(QDialog):
 
         self.canvas = RoiCanvas(self)
         self.canvas.edited.connect(self._update_readout)
+        self.canvas.geometry_modified.connect(self._mark_dirty)
         self.canvas.holes_changed.connect(lambda: self._refresh_hole_combo(self._current_face()))
         self.canvas.add_at_cursor.connect(self._on_add_at_cursor)
         self.canvas.copy_requested.connect(self._on_copy)
@@ -1577,8 +1594,11 @@ class RoiEditorDialog(QDialog):
             self.btn_zoom_fit,
             self.btn_zoom_in,
             self.btn_save,
+            self.btn_close,
         ):
             w.setEnabled(not on)
+        if not on:
+            self.btn_save.setEnabled(self._loaded_face is not None and self._loaded_face == self._current_face())
         if on:
             self._overlay.show_message(title, detail)
         else:
@@ -1672,15 +1692,20 @@ class RoiEditorDialog(QDialog):
         self.hole_list.clear()
         names = hole_ids_for_face(self._rules, face)
         hole_numbers: Dict[str, int] = {}
-        if not names:
+        if not names and not self.canvas.ellipses:
             self.hole_combo.addItem("(no rule holes for this face)", userData="")
             self.canvas.hole_numbers = {}
             return
+        rule_keys = set()
+        if not names:
+            self.hole_combo.addItem("(no rule holes for this face)", userData="")
         for idx, name in enumerate(names, start=1):
             hole_numbers[name] = idx
             ck = canonical_hole_key(name)
-            if ck and ck not in hole_numbers:
-                hole_numbers[ck] = idx
+            if ck:
+                rule_keys.add(ck)
+                if ck not in hole_numbers:
+                    hole_numbers[ck] = idx
             is_placed = name in used or (ck in used_keys)
             suffix = " — Placed" if is_placed else " — Missing"
             self.hole_combo.addItem(f"{name}{suffix}", userData=name)
@@ -1688,11 +1713,35 @@ class RoiEditorDialog(QDialog):
             item.setData(Qt.ItemDataRole.UserRole, name)
             item.setIcon(make_svg_icon("check" if is_placed else "alert", c["pass"] if is_placed else c["warn"], 13))
             self.hole_list.addItem(item)
+        # Also surface any orphan / duplicate ellipses not matching rule holes so operator can inspect/delete them
+        seen_canon: Dict[str, int] = {}
+        for e_idx, e in enumerate(self.canvas.ellipses):
+            ename = str(e.get("name") or "").strip()
+            eck = canonical_hole_key(ename)
+            count = seen_canon.get(eck or ename, 0) + 1
+            seen_canon[eck or ename] = count
+            is_orphan = (ename not in names) and (not eck or eck not in rule_keys)
+            if is_orphan or count > 1:
+                tag = "Duplicate" if count > 1 else "Extra — not in rules"
+                extra_item = QListWidgetItem(f"[!]  {ename or '?'}   ({tag})")
+                extra_item.setData(Qt.ItemDataRole.UserRole, ename)
+                extra_item.setData(Qt.ItemDataRole.UserRole + 1, e_idx)
+                extra_item.setIcon(make_svg_icon("alert", c["warn"], 13))
+                self.hole_list.addItem(extra_item)
         self.canvas.hole_numbers = hole_numbers
         self._sync_hole_list_selection()
 
     def _on_hole_list_clicked(self, item: QListWidgetItem) -> None:
         if self._busy_flag or self._syncing_list:
+            return
+        explicit_idx = item.data(Qt.ItemDataRole.UserRole + 1)
+        if isinstance(explicit_idx, int) and 0 <= explicit_idx < len(self.canvas.ellipses):
+            self.canvas.selected = explicit_idx
+            self.canvas.place_name = None
+            self.canvas.unsetCursor()
+            self._update_readout()
+            self.canvas.update()
+            self.canvas.setFocus(Qt.FocusReason.OtherFocusReason)
             return
         name = str(item.data(Qt.ItemDataRole.UserRole) or "").strip()
         if not name:
@@ -1723,6 +1772,65 @@ class RoiEditorDialog(QDialog):
             return
         self._on_place()
 
+    def _mark_dirty(self) -> None:
+        if self._loaded_face is not None:
+            self._dirty = True
+
+    def _revert_face_combo_to_loaded(self) -> None:
+        if self._loaded_face is None:
+            self.btn_save.setEnabled(False)
+            return
+        idx = self.face_combo.findData(self._loaded_face)
+        if idx >= 0 and idx != self.face_combo.currentIndex():
+            self.face_combo.blockSignals(True)
+            self.face_combo.setCurrentIndex(idx)
+            self.face_combo.blockSignals(False)
+        self.btn_save.setEnabled(self._loaded_face == self._current_face())
+
+    def _handle_failed_capture(self, face: str) -> None:
+        """Never leave target face selected with previous face's frame/ellipses and Save ROIs active."""
+        if self._loaded_face is not None and self._loaded_face != face:
+            self._revert_face_combo_to_loaded()
+            return
+        if self._loaded_face is None:
+            # Try loading existing saved reference snapshot + ellipses for offline editing if present
+            path = self._roi_path(face)
+            ref_path = os.path.join(os.path.dirname(path), face_ref_image_basename(face))
+            fallback_frame = None
+            if os.path.isfile(ref_path):
+                try:
+                    import cv2
+                    img = cv2.imread(ref_path, cv2.IMREAD_COLOR)
+                    if img is not None and img.size > 0:
+                        fallback_frame = img
+                except Exception:
+                    fallback_frame = None
+            if fallback_frame is not None:
+                self._apply_captured_frame(face, fallback_frame, keep_ellipses=False)
+                self.status.setText(f"Camera offline — loaded saved reference image for Face {face}.")
+                return
+            self.btn_save.setEnabled(False)
+
+    def _confirm_discard_or_save_dirty(self) -> bool:
+        """Return True if safe to proceed (saved or discarded), False if user cancelled."""
+        if not self._dirty or not self._loaded_face:
+            return True
+        ans = QMessageBox.question(
+            self,
+            "Unsaved ROI changes",
+            f"Face {self._loaded_face} has unsaved ROI changes.\n\nSave changes before continuing?",
+            QMessageBox.StandardButton.Save
+            | QMessageBox.StandardButton.Discard
+            | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Save,
+        )
+        if ans == QMessageBox.StandardButton.Cancel:
+            return False
+        if ans == QMessageBox.StandardButton.Save:
+            return self._save_face(self._loaded_face, quiet=True)
+        self._dirty = False
+        return True
+
     def _on_geometry_spin_changed(self) -> None:
         if self._syncing_spins or self._busy_flag:
             return
@@ -1733,11 +1841,18 @@ class RoiEditorDialog(QDialog):
         e["w"] = float(max(MIN_AXIS, self.spin_w.value()))
         e["h"] = float(max(MIN_AXIS, self.spin_h.value()))
         e["angle"] = float(self.spin_angle.value())
+        self._mark_dirty()
         self.canvas.update()
-        self._update_readout(sync_spins=False)
+        self._update_readout(sync_spins=True)
 
     def _on_face_changed(self) -> None:
         if self._busy_flag:
+            return
+        target = self._current_face()
+        if self._loaded_face and target == self._loaded_face:
+            return
+        if not self._confirm_discard_or_save_dirty():
+            self._revert_face_combo_to_loaded()
             return
         self._capture_current_face()
 
@@ -1750,6 +1865,7 @@ class RoiEditorDialog(QDialog):
         if cq is None or self._snap_q is None:
             self.status.setText(f"Face {face} has no live worker.")
             QMessageBox.warning(self, "Edit hole ROIs", f"Face {face} is not running. Cameras were not killed.")
+            self._handle_failed_capture(face)
             return
         self._set_busy(True, "Capturing snapshot…", f"Face {face}. Do not close the main window.")
         self.status.setText(f"Capturing Face {face}…")
@@ -1758,6 +1874,7 @@ class RoiEditorDialog(QDialog):
         except Exception as exc:
             self._set_busy(False)
             QMessageBox.warning(self, "Edit hole ROIs", f"Could not request snapshot: {exc}")
+            self._handle_failed_capture(face)
             return
         msg = wait_worker_event(self._snap_q, face, "snapshot", SNAPSHOT_TIMEOUT_S)
         self._set_busy(False)
@@ -1769,6 +1886,7 @@ class RoiEditorDialog(QDialog):
                 f"No snapshot from Face {face} within {int(SNAPSHOT_TIMEOUT_S)}s.\n"
                 "Cameras stay up. Try again after the tile shows a picture.",
             )
+            self._handle_failed_capture(face)
             return
         self._apply_captured_frame(face, msg["frame"], keep_ellipses=keep_ellipses)
 
@@ -1783,6 +1901,7 @@ class RoiEditorDialog(QDialog):
                 "Edit hole ROIs",
                 f"Face {face} has no camera index. Assign camera faces first.",
             )
+            self._handle_failed_capture(face)
             return
         self._set_busy(True, "Capturing snapshot…", f"Face {face} USB {usb}. Other cameras stay closed.")
         self.status.setText(f"Opening Face {face} (USB {usb})…")
@@ -1801,18 +1920,23 @@ class RoiEditorDialog(QDialog):
                 f"Could not freeze Face {face} (USB {usb}).\n"
                 "The camera was released. Check the cable, then try again.",
             )
+            self._handle_failed_capture(face)
             return
         self._apply_captured_frame(face, frame, keep_ellipses=keep_ellipses)
 
     def _apply_captured_frame(self, face: str, frame, keep_ellipses: bool = False) -> None:
         h, w = frame.shape[:2]
         self._frame_size = (w, h)
+        self.spin_cx.setRange(0, max(0, w - 1))
+        self.spin_cy.setRange(0, max(0, h - 1))
         self._last_frame = frame.copy() if frame is not None else None
+        self._loaded_face = str(face).upper()
         self.canvas.set_frame(frame)
         self.canvas.place_name = None
         self.canvas._drag = None
         path = self._roi_path(face)
         if not keep_ellipses:
+            self._dirty = False
             self.canvas.reset_view()
             ellipses, calib_w, calib_h = _load_circles(path)
             if calib_w and calib_h and (calib_w != w or calib_h != h):
@@ -1834,6 +1958,7 @@ class RoiEditorDialog(QDialog):
             f"Face {face}  {w}×{h}  ·  {n} hole(s)  ·  {os.path.basename(path)}{released}{recap}"
         )
         self._update_readout()
+        self.btn_save.setEnabled(self._loaded_face == self._current_face())
         self.canvas.update()
         self.canvas.setFocus(Qt.FocusReason.OtherFocusReason)
 
@@ -1862,14 +1987,23 @@ class RoiEditorDialog(QDialog):
         self.canvas.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _unused_rule_names(self) -> List[str]:
+        try:
+            from connectivity_rules_io import canonical_hole_key
+        except ImportError:
+            canonical_hole_key = lambda x: str(x or "").strip().upper()
         used = {e["name"] for e in self.canvas.ellipses}
-        return [n for n in hole_ids_for_face(self._rules, self._current_face()) if n and n not in used]
+        used_keys = {canonical_hole_key(u) for u in used if canonical_hole_key(u)}
+        return [
+            n
+            for n in hole_ids_for_face(self._rules, self._current_face())
+            if n and n not in used and (not canonical_hole_key(n) or canonical_hole_key(n) not in used_keys)
+        ]
 
     def _combo_hole_name(self) -> str:
         return str(self.hole_combo.currentData() or "").strip()
 
     def _on_add_at_cursor(self, x: float, y: float) -> None:
-        if self._busy_flag:
+        if self._busy_flag or self._loaded_face is None:
             return
         name = self._combo_hole_name()
         if not name:
@@ -1878,7 +2012,7 @@ class RoiEditorDialog(QDialog):
         if not name:
             self.status.setText("Pick a hole name from the rule list.")
             return
-        existing = next((i for i, e in enumerate(self.canvas.ellipses) if e["name"] == name), -1)
+        existing = self._find_ellipse_index_for_name(name)
         if existing >= 0:
             unused = self._unused_rule_names()
             if not unused:
@@ -1901,6 +2035,7 @@ class RoiEditorDialog(QDialog):
         self.canvas.selected = len(self.canvas.ellipses) - 1
         self.canvas.place_name = None
         self.canvas.unsetCursor()
+        self._mark_dirty()
         self._refresh_hole_combo(self._current_face())
         self.status.setText(
             f"Placed {name}. Drag to move; +/- width; [ ] height; arrows rotate."
@@ -1926,6 +2061,7 @@ class RoiEditorDialog(QDialog):
             "angle": float(e.get("angle", 0) or 0),
         })
         self.canvas.selected = len(self.canvas.ellipses) - 1
+        self._mark_dirty()
         self._refresh_hole_combo(self._current_face())
         self.status.setText(f"Copied as {unused[0]} (+20 px).")
         self._update_readout()
@@ -2005,10 +2141,16 @@ class RoiEditorDialog(QDialog):
                 pass
             return None
 
-    def _on_save(self) -> None:
+    def _save_face(self, face: str, quiet: bool = False) -> bool:
         if self._busy_flag:
-            return
-        face = self._current_face()
+            return False
+        if self._loaded_face is None or self._loaded_face != str(face).upper():
+            QMessageBox.warning(
+                self,
+                "Edit hole ROIs",
+                f"Cannot save Face {face} because no valid snapshot/ROI set is loaded for this face.",
+            )
+            return False
         path = self._roi_path(face)
         w, h = self._frame_size
         busy_detail = (
@@ -2018,46 +2160,73 @@ class RoiEditorDialog(QDialog):
         )
         self._set_busy(True, "Applying ROIs…", busy_detail)
         try:
-            ref_basename = self._save_reference_snapshot(face, path)
+            if self.canvas.ellipses:
+                ref_basename = self._save_reference_snapshot(face, path)
+            else:
+                ref_basename = None
+                stale_ref = os.path.join(os.path.dirname(path) or ".", face_ref_image_basename(face))
+                if os.path.isfile(stale_ref):
+                    try:
+                        os.remove(stale_ref)
+                    except OSError:
+                        pass
             _save_circles(path, self.canvas.ellipses, w, h, ref_image=ref_basename)
         except OSError as exc:
             self._set_busy(False)
             QMessageBox.critical(self, "Edit hole ROIs", f"Could not write:\n{path}\n{exc}")
-            return
+            return False
+        self._dirty = False
+        self._refresh_hole_combo(face)
         cq = self._comm.get(face)
         if self._setup_mode or cq is None:
             self._set_busy(False)
-            QMessageBox.information(
-                self,
-                "ROIs saved",
-                f"Saved {len(self.canvas.ellipses)} hole(s) for Face {face}.\n"
-                f"{path}\n\n"
-                "Start inspection when ready. Workers will load these hole ROIs.",
-            )
-            return
+            if not quiet:
+                QMessageBox.information(
+                    self,
+                    "ROIs saved",
+                    f"Saved {len(self.canvas.ellipses)} hole(s) for Face {face}.\n"
+                    f"{path}\n\n"
+                    "Start inspection when ready. Workers will load these hole ROIs.",
+                )
+            return True
         try:
             cq.put({"action": "reload_rois"})
         except Exception as exc:
             self._set_busy(False)
-            QMessageBox.warning(
-                self,
-                "Saved on disk",
-                f"ROIs saved, but reload could not be sent ({exc}). "
-                "Restart the app if overlays are missing. Cameras were not killed.",
-            )
-            return
+            if not quiet:
+                QMessageBox.warning(
+                    self,
+                    "Saved on disk",
+                    f"ROIs saved, but reload could not be sent ({exc}). "
+                    "Restart the app if overlays are missing. Cameras were not killed.",
+                )
+            return True
         msg = wait_worker_event(self._snap_q, face, "reload_rois", APPLY_TIMEOUT_S)
         self._set_busy(False)
-        n = len(self.canvas.ellipses)
-        if not msg or not msg.get("ok"):
-            QMessageBox.warning(
-                self,
-                "Saved on disk",
-                f"Wrote {n} hole(s) to {os.path.basename(path)}.\n"
-                "Worker did not confirm reload in time. Restart the app if overlays are missing. "
-                "Cameras were not killed.",
-            )
+        if not quiet:
+            if msg and msg.get("ok"):
+                self.status.setText(f"Saved and reloaded {msg.get('rois', 0)} ROI(s) on Face {face}.")
+            else:
+                self.status.setText(f"Saved {path} — live worker will pick up changes shortly.")
+        return True
+
+    def _on_save(self) -> None:
+        if self._busy_flag:
             return
-        self._refresh_hole_combo(face)
-        self.status.setText(f"Saved {n} hole(s) on Face {face}. Live overlay will update on the next frame.")
-        QMessageBox.information(self, "ROIs applied", f"Saved {n} hole(s) for Face {face}. Cameras stayed live.")
+        self._save_face(self._current_face(), quiet=False)
+
+    def reject(self) -> None:
+        if self._busy_flag:
+            return
+        if not self._confirm_discard_or_save_dirty():
+            return
+        super().reject()
+
+    def closeEvent(self, event) -> None:
+        if self._busy_flag:
+            event.ignore()
+            return
+        if not self._confirm_discard_or_save_dirty():
+            event.ignore()
+            return
+        super().closeEvent(event)

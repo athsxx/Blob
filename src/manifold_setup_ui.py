@@ -31,6 +31,7 @@ from config_loader import (
     save_manifold_registry_entries,
     list_config_subdirs_with_rules,
     slug_manifold_folder_id,
+    unique_manifold_folder_id,
     validate_manifold_folder_id,
     face_roi_basename,
     mark_setup_complete,
@@ -64,6 +65,7 @@ class _ManifoldDiskWorker(QThread):
     """Create manifold folder, workbook, rules, ROI stubs, and registry entry off the GUI thread."""
 
     succeeded = pyqtSignal(int)
+    warnings_found = pyqtSignal(list)
     failed = pyqtSignal(str)
 
     def __init__(
@@ -115,16 +117,15 @@ class _ManifoldDiskWorker(QThread):
                     backup=False,
                     apply_legacy_aliases=apply_legacy,
                 )
-                if self._xlsx_path.lower().endswith(".xlsx"):
-                    shutil.copy2(self._xlsx_path, dest_sheet)
-                else:
-                    # Convert .csv / .xlsm into a clean standard .xlsx workbook with SOP tab.
-                    write_connections_workbook(
-                        dest_sheet,
-                        clean_rules,
-                        apply_legacy_aliases=apply_legacy,
-                    )
+                # Always write normalized standard 5-column workbook so .xlsx and .json never drift
+                write_connections_workbook(
+                    dest_sheet,
+                    clean_rules,
+                    apply_legacy_aliases=apply_legacy,
+                )
                 rule_count = len(clean_rules)
+                if parsed.errors:
+                    self.warnings_found.emit(list(parsed.errors))
             else:
                 src_dir = os.path.join(self._config_dir, self._template)
                 src_rules = os.path.join(src_dir, "connectivity_rules.json")
@@ -216,6 +217,7 @@ class AddManifoldDialog(QDialog):
         self.created_label: Optional[str] = None
         self._created_folder: Optional[str] = None
         self._created_rule_count: int = 0
+        self._import_warnings: List[str] = []
         self._disk_worker: Optional[_ManifoldDiskWorker] = None
         self._import_xlsx_path: str = ""
         self._folder_user_edited = False
@@ -472,7 +474,11 @@ class AddManifoldDialog(QDialog):
             self.edit_name.setProperty("missing", "false")
             _repolish(self.edit_name)
         if not self._folder_user_edited:
-            slug = slug_manifold_folder_id(text)
+            slug = (
+                unique_manifold_folder_id(self._config_dir, text)
+                if text.strip()
+                else slug_manifold_folder_id(text)
+            )
             self.edit_folder.blockSignals(True)
             self.edit_folder.setText(slug)
             self.edit_folder.blockSignals(False)
@@ -553,6 +559,7 @@ class AddManifoldDialog(QDialog):
         if hasattr(self, "_overlay") and self._overlay is not None:
             self._overlay.show_message("Creating manifold", f"Writing config/{folder_id}/…")
 
+        self._import_warnings = []
         self._disk_worker = _ManifoldDiskWorker(
             self._config_dir,
             display,
@@ -561,6 +568,7 @@ class AddManifoldDialog(QDialog):
             self._import_xlsx_path,
             self,
         )
+        self._disk_worker.warnings_found.connect(self._on_import_warnings)
         self._disk_worker.succeeded.connect(
             partial(self._on_create_disk_done, display, folder_id)
         )
@@ -629,6 +637,9 @@ class AddManifoldDialog(QDialog):
                 f"config/{folder}/ is ready ({len(rules)} rule(s), all ROIs placed). Click Done to return."
             )
 
+    def _on_import_warnings(self, notes: list) -> None:
+        self._import_warnings = [str(n) for n in (notes or [])]
+
     def _on_create_disk_done(self, display: str, folder_id: str, rule_count: int) -> None:
         if hasattr(self, "_overlay") and self._overlay is not None:
             self._overlay.clear()
@@ -640,6 +651,12 @@ class AddManifoldDialog(QDialog):
         self.btn_close.setText("Done")
         self._refresh_post_create_status()
         self._disk_worker = None
+        warn_block = ""
+        if self._import_warnings:
+            preview = "\n".join(f"• {w}" for w in self._import_warnings[:8])
+            if len(self._import_warnings) > 8:
+                preview += f"\n… and {len(self._import_warnings) - 8} more"
+            warn_block = f"\n\nSkipped / warning rows during import:\n{preview}"
         next_step = (
             "1. Click '1. Edit / Load Hole Connections…' to load your Excel/CSV sheet or type rules.\n"
             "2. Click '2. Place Hole ROIs (Faces A–F)…' to draw hole ellipses."
@@ -651,7 +668,7 @@ class AddManifoldDialog(QDialog):
             self,
             "Manifold created",
             f"{display}\n\nFolder: config/{folder_id}/\n"
-            f"Rules loaded: {rule_count}\n\n"
+            f"Rules loaded: {rule_count}{warn_block}\n\n"
             f"Next steps:\n{next_step}",
         )
 
@@ -727,13 +744,16 @@ class AddManifoldDialog(QDialog):
 
                     wiz = FaceAssignWizardDialog(
                         self._config_dir,
-                        self._cameras_file,
                         self._stylesheet,
                         self,
                     )
-                    wiz.exec()
+                    if wiz.exec() != QDialog.DialogCode.Accepted:
+                        return
                 except Exception as exc:
                     QMessageBox.warning(self, "Assign camera faces", str(exc))
+                    return
+            else:
+                return
         self._cameras = load_all_cameras_from_file(self._cameras_file)
         from roi_editor import RoiEditorDialog
 
@@ -751,10 +771,22 @@ class AddManifoldDialog(QDialog):
         self._refresh_post_create_status()
 
     def _on_close_clicked(self) -> None:
-        if self.created_label:
+        if self.created_label and self._created_folder:
+            rules = load_rules_file(
+                os.path.join(self._config_dir, self._created_folder, "connectivity_rules.json")
+            )
+            rois = roi_names_by_face(self._config_dir, self._created_folder)
+            missing = unknown_holes_vs_rois(rules, rois)
+            if rules and not missing and self._port_map_exists():
+                mark_setup_complete(self._config_dir, True, self.created_label)
             self.accept()
         else:
             self.reject()
+
+    def reject(self) -> None:
+        if self._disk_worker is not None and self._disk_worker.isRunning():
+            return
+        super().reject()
 
     def closeEvent(self, event) -> None:
         if self._disk_worker is not None and self._disk_worker.isRunning():

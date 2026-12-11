@@ -395,7 +395,7 @@ class CameraWorker:
             ref_path = ref_name if os.path.isabs(str(ref_name)) else os.path.join(cfg_dir, str(ref_name))
             self._ref_image_path = ref_path
             self._ref_image_bgr = None
-            if os.path.isfile(ref_path):
+            if self.rois and os.path.isfile(ref_path):
                 ref_img = cv2.imread(ref_path, cv2.IMREAD_COLOR)
                 if ref_img is not None and ref_img.size > 0:
                     self._ref_image_bgr = ref_img

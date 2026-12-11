@@ -45,6 +45,7 @@ from connectivity_rules_io import (
     normalize_output_face,
     pair_exit_holes_and_faces,
     plan_roi_alignment,
+    preserve_rule_attributes,
     roi_names_by_face,
     rules_from_spreadsheet,
     save_rules_atomic,
@@ -194,6 +195,12 @@ class RuleEditorDialog(QDialog):
         btn_row.addWidget(save_xlsx_btn)
         btn_row.addWidget(load_btn)
         btn_row.addStretch(1)
+        self.chk_prune_rois = QCheckBox("Remove ROI ellipses not in table")
+        self.chk_prune_rois.setChecked(False)
+        self.chk_prune_rois.setToolTip(
+            "Leave unchecked to preserve extra calibrated ROI ellipses on disk (.bak backup is always created when modified)."
+        )
+        btn_row.addWidget(self.chk_prune_rois)
         layout.addLayout(btn_row)
 
         save_row = QHBoxLayout()
@@ -209,8 +216,61 @@ class RuleEditorDialog(QDialog):
         save_row.addWidget(self._save_btn)
         layout.addLayout(save_row)
 
+        self._clean_signature: List[tuple] = []
         self._fill_from_rules(self._old_rules)
         self._overlay = SessionBusyOverlay(self)
+
+    def _table_signature(self) -> List[tuple]:
+        sig = []
+        for r in range(self.table.rowCount()):
+            box = self._manual_box(r)
+            sig.append((
+                bool(box is not None and box.isChecked()),
+                self._cell_text(r, COL_INSERT),
+                self._cell_text(r, COL_INSERT_VIEW),
+                self._cell_text(r, COL_INSPECTION),
+                self._cell_text(r, COL_EXIT_VIEW),
+            ))
+        return sig
+
+    def _is_table_dirty(self) -> bool:
+        return self._table_signature() != self._clean_signature
+
+    def _confirm_discard_dirty_table(self, action_title: str = "Unsaved changes") -> bool:
+        if not self._is_table_dirty():
+            return True
+        ans = QMessageBox.question(
+            self,
+            action_title,
+            "You have unsaved edits in the Hole connections table.\n\nDiscard unsaved edits?",
+            QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        return ans == QMessageBox.StandardButton.Discard
+
+    def _validate_incomplete_table_rows(self) -> List[str]:
+        errs: List[str] = []
+        for r in range(self.table.rowCount()):
+            ins = self._cell_text(r, COL_INSERT)
+            ins_v = self._cell_text(r, COL_INSERT_VIEW)
+            out_h = self._cell_text(r, COL_INSPECTION)
+            out_v = self._cell_text(r, COL_EXIT_VIEW)
+            if not ins and not out_h:
+                continue
+            if not ins:
+                errs.append(f"Row {r + 1}: Insert Rod is empty (For Inspection has {out_h!r}).")
+            if not ins_v or not parse_face_to_faces(normalize_input_face(ins_v)):
+                errs.append(f"Row {r + 1}: Insert View {ins_v!r} must be valid face(s) A–F.")
+            if not out_h:
+                errs.append(f"Row {r + 1}: For Inspection is empty for Insert Rod {ins!r}.")
+            exit_faces = split_cell_list(out_v)
+            if not exit_faces:
+                errs.append(f"Row {r + 1}: Exit View is empty for Insert Rod {ins!r}.")
+            else:
+                for ef in exit_faces:
+                    if not parse_face_to_faces(normalize_output_face(ef)):
+                        errs.append(f"Row {r + 1}: Exit View {ef!r} must be valid face(s) A–F.")
+        return errs
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -310,8 +370,15 @@ class RuleEditorDialog(QDialog):
         return rows
 
     def _rules_from_table(self) -> List[Dict[str, Any]]:
-        return merge_connection_rows(
+        merged = merge_connection_rows(
             self._rows_from_table(),
+            apply_legacy_aliases=self._apply_legacy_aliases,
+        )
+        return preserve_rule_attributes(
+            self._old_rules,
+            merged,
+            preserve_logic=True,
+            preserve_mandatory=True,
             apply_legacy_aliases=self._apply_legacy_aliases,
         )
 
@@ -323,12 +390,21 @@ class RuleEditorDialog(QDialog):
         )
         if not sheet_rows:
             self._add_row()
-            return
-        for item in sheet_rows:
-            self._add_row(item)
+        else:
+            for item in sheet_rows:
+                self._add_row(item)
+        self._clean_signature = self._table_signature()
 
     def _save_spreadsheet(self) -> None:
+        row_errs = self._validate_incomplete_table_rows()
+        if row_errs:
+            QMessageBox.warning(self, "Save spreadsheet", "\n".join(row_errs[:12]))
+            return
         rules = self._rules_from_table()
+        val_errs = validate_rules(rules, apply_legacy_aliases=self._apply_legacy_aliases)
+        if val_errs:
+            QMessageBox.warning(self, "Save spreadsheet", "\n".join(val_errs[:12]))
+            return
         if not rules:
             QMessageBox.warning(
                 self,
@@ -361,6 +437,8 @@ class RuleEditorDialog(QDialog):
         )
 
     def _load_spreadsheet(self) -> None:
+        if not self._confirm_discard_dirty_table("Load spreadsheet"):
+            return
         path, _ = QFileDialog.getOpenFileName(
             self,
             "Load spreadsheet",
@@ -391,10 +469,21 @@ class RuleEditorDialog(QDialog):
                     "The selected spreadsheet contains no usable hole connection rows.",
                 )
                 return
-            # Only carry over previous Manual flags if the imported sheet has no Manual column.
             if "execution" not in parsed.mapped:
                 rules = carry_manual_checks(self._old_rules, rules)
+            rules = preserve_rule_attributes(
+                self._old_rules,
+                rules,
+                preserve_logic=("logic" not in parsed.mapped),
+                preserve_mandatory=("mandatory" not in parsed.mapped),
+                apply_legacy_aliases=self._apply_legacy_aliases,
+            )
             diff, plan = self._diff_with_roi_plan(rules, parsed.source_row_count)
+        except Exception as exc:
+            if hasattr(self, "_overlay") and self._overlay is not None:
+                self._overlay.clear()
+            QMessageBox.warning(self, "Load spreadsheet", f"Could not load spreadsheet:\n{exc}")
+            return
         finally:
             if hasattr(self, "_overlay") and self._overlay is not None:
                 self._overlay.clear()
@@ -425,6 +514,10 @@ class RuleEditorDialog(QDialog):
                 "Hole connections",
                 "STOP inspection before saving hole connections.",
             )
+            return
+        row_errs = self._validate_incomplete_table_rows()
+        if row_errs:
+            QMessageBox.warning(self, "Hole connections", "\n".join(row_errs[:12]))
             return
         rules = self._rules_from_table()
         errors = validate_rules(rules, apply_legacy_aliases=self._apply_legacy_aliases)
@@ -483,7 +576,10 @@ class RuleEditorDialog(QDialog):
         rules: List[Dict[str, Any]],
         merged_from_rows: int,
     ) -> tuple:
-        plan = plan_roi_alignment(self._config_dir, self._folder, rules)
+        prune = bool(getattr(self, "chk_prune_rois", None) and self.chk_prune_rois.isChecked())
+        plan = plan_roi_alignment(
+            self._config_dir, self._folder, rules, drop_unmatched=prune
+        )
         diff = diff_rules(
             self._old_rules,
             rules,
@@ -513,9 +609,12 @@ class RuleEditorDialog(QDialog):
             QMessageBox.critical(self, "Hole connections", f"Could not write:\n{self._path}\n{exc}")
             return
         if plan is None:
-            plan = plan_roi_alignment(self._config_dir, self._folder, clean_rules)
+            prune = bool(getattr(self, "chk_prune_rois", None) and self.chk_prune_rois.isChecked())
+            plan = plan_roi_alignment(
+                self._config_dir, self._folder, clean_rules, drop_unmatched=prune
+            )
         try:
-            apply_roi_alignment(plan)
+            apply_roi_alignment(plan, backup=True)
         except Exception as exc:
             QMessageBox.critical(
                 self,
@@ -535,6 +634,7 @@ class RuleEditorDialog(QDialog):
             workbook_note = f"\n\nNote: Could not sync {INSPECTION_WORKBOOK_NAME} (is it open in Excel?): {exc}"
         self._old_rules = clean_rules
         self._roi_names = roi_names_by_face(self._config_dir, self._folder)
+        self._clean_signature = self._table_signature()
         self.saved = True
         extra = ""
         if diff.unknown_holes:
@@ -549,3 +649,14 @@ class RuleEditorDialog(QDialog):
             f"{extra}{workbook_note}",
         )
         self.accept()
+
+    def reject(self) -> None:
+        if not self._confirm_discard_dirty_table("Close hole connections"):
+            return
+        super().reject()
+
+    def closeEvent(self, event) -> None:
+        if not self.saved and not self._confirm_discard_dirty_table("Close hole connections"):
+            event.ignore()
+            return
+        super().closeEvent(event)
