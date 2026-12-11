@@ -1,8 +1,8 @@
 """
 Deterministic ROI Radiometry & UVC Exposure Control Module.
 
-Shared single source of truth for both the Phase-0 feasibility bench harness
-(`tools/burr_feasibility_harness.py`) and live `CameraWorker` frame processing
+Powers fast tight-patch green-laser presence detection, neighbor-bleed
+isolation, glare rejection, and UVC exposure control for `CameraWorker`
 (`src/camera_worker.py`).
 
 Physics & Design Principles:

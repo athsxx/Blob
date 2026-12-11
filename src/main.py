@@ -236,7 +236,23 @@ def main():
         dashboard.apply_resolved_cameras(cameras)
     
     # Rules + ROI folder from manifolds_registry.json (label → config subfolder)
-    cfg_folder = manifold_folder_for_label(selected_manifold, args.config_dir) or "DALIA"
+    cfg_folder = manifold_folder_for_label(selected_manifold, args.config_dir)
+    if not cfg_folder:
+        if str(selected_manifold or "").strip().upper() in ("", "DALIA"):
+            cfg_folder = "DALIA"
+        else:
+            msg = (
+                f"Manifold {selected_manifold!r} is not registered in "
+                f"{os.path.join(args.config_dir, 'manifolds_registry.json')}.\n"
+                "Refusing to fall back to DALIA."
+            )
+            print(f"[ERROR] {msg}")
+            logger.log_system("ERROR", msg)
+            if qt_app and dashboard:
+                from PyQt6.QtWidgets import QMessageBox
+                QMessageBox.critical(dashboard, "Configuration error", msg)
+            logger.stop()
+            return
     rule_file = os.path.normpath(
         os.path.join(args.config_dir, cfg_folder, "connectivity_rules.json")
     )
@@ -339,7 +355,19 @@ def main():
                 print(f"[Main] Manual mode: single rule {custom_rule_id}")
             else:
                 engine.guided_mode = False
-                print(f"[Main] Manual rule {custom_rule_id!r} not runnable with current cameras — reactive mode")
+                w = (
+                    f"Manual rule {custom_rule_id!r} requires camera face(s) not enabled in "
+                    f"cameras.json (enabled faces: {', '.join(sorted(available_faces))})."
+                )
+                print(f"[WARN] {w}")
+                logger.log_system("WARN", w)
+                if qt_app and dashboard:
+                    from PyQt6.QtWidgets import QMessageBox
+                    QMessageBox.warning(
+                        dashboard,
+                        "Camera face disabled",
+                        f"{w}\n\nEnable the required camera(s) in Camera Setup, or press Start to monitor all available rules.",
+                    )
         else:
             engine.guided_mode = False
             print("[Main] Manual mode: no rule selected — reactive mode (all rules)")

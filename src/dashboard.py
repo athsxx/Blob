@@ -1555,6 +1555,7 @@ if HAS_PYQT6:
         sig_open_camera_setup = pyqtSignal(str)
         sig_back = pyqtSignal()
         sig_add_manifold = pyqtSignal()
+        sig_manifold_changed = pyqtSignal(str)
 
         def __init__(self, config_dir: str, project_root: str, parent=None):
             super().__init__(parent)
@@ -1734,8 +1735,10 @@ if HAS_PYQT6:
             self.combo_manifold.blockSignals(False)
             self._refresh_recipe_panel()
 
-        def _on_manifold_changed(self, _txt: str) -> None:
+        def _on_manifold_changed(self, txt: str) -> None:
             self._refresh_recipe_panel()
+            if txt.strip():
+                self.sig_manifold_changed.emit(txt.strip())
 
         def _refresh_recipe_panel(self) -> None:
             c = theme_tokens()
@@ -1761,13 +1764,21 @@ if HAS_PYQT6:
                     drawn = rois.get(face) or set()
                     drawn_keys = {canonical_hole_key(r) for r in drawn if canonical_hole_key(r)}
                     placed = sum(1 for h in req if h in drawn or canonical_hole_key(h) in drawn_keys)
-                    ok = placed >= len(req)
                     self.face_grid_table.setItem(idx, 0, QTableWidgetItem(f"Face {face}"))
                     self.face_grid_table.setItem(idx, 1, QTableWidgetItem(f"{placed} / {len(req)}"))
-                    st_item = QTableWidgetItem("Ready" if ok else f"{len(req) - placed} missing")
-                    self.face_grid_table.setItem(idx, 2, st_item)
-                is_ready = (not missing) and setup_is_complete(self._config_dir, label)
-                if not missing:
+                    if not rules:
+                        st_txt = "No rules"
+                    elif placed >= len(req):
+                        st_txt = "Ready"
+                    else:
+                        st_txt = f"{len(req) - placed} missing"
+                    self.face_grid_table.setItem(idx, 2, QTableWidgetItem(st_txt))
+                has_rules = len(rules) > 0
+                is_ready = has_rules and (not missing) and setup_is_complete(self._config_dir, label)
+                if not has_rules:
+                    self.readiness_badge.setText("0 rules — add connections")
+                    self.readiness_badge.setStyleSheet(f"color: {c['warn']}; font-family: 'Cascadia Mono', monospace; font-weight: 600;")
+                elif not missing:
                     self.readiness_badge.setText("Ready")
                     self.readiness_badge.setStyleSheet(f"color: {c['pass']}; font-family: 'Cascadia Mono', monospace; font-weight: 600;")
                 else:
@@ -1854,6 +1865,7 @@ if HAS_PYQT6:
         sig_back = pyqtSignal()
         sig_add_manifold = pyqtSignal()
         sig_open_camera_setup = pyqtSignal(str)
+        sig_manifold_changed = pyqtSignal(str)
 
         def __init__(self, project_root: str, config_dir: str, parent=None):
             super().__init__(parent)
@@ -1951,14 +1963,14 @@ if HAS_PYQT6:
             btn_setup = QPushButton("Camera & ROI setup")
             btn_setup.setObjectName("pageSecondary")
             btn_setup.clicked.connect(lambda: self.sig_open_camera_setup.emit(self.combo_manifold.currentText()))
-            btn_go = QPushButton("Start manual check")
-            btn_go.setObjectName("pagePrimary")
-            btn_go.setMinimumWidth(160)
-            btn_go.clicked.connect(self._emit_continue_if_ok)
+            self.btn_go = QPushButton("Start manual check")
+            self.btn_go.setObjectName("pagePrimary")
+            self.btn_go.setMinimumWidth(160)
+            self.btn_go.clicked.connect(self._emit_continue_if_ok)
             fl.addWidget(btn_back)
             fl.addWidget(btn_setup)
             fl.addStretch(1)
-            fl.addWidget(btn_go)
+            fl.addWidget(self.btn_go)
             ll.addWidget(footer)
 
             # RIGHT PANE (42%): Selected Rule Optical Path Inspector
@@ -2058,9 +2070,18 @@ if HAS_PYQT6:
                 self._rules_raw = []
             return bool(self._rules_raw)
 
-        def _on_manifold_changed(self, _txt: str) -> None:
+        def _on_manifold_changed(self, txt: str) -> None:
             self._load_rules_file()
             self._refill_rules_combo()
+            if txt.strip():
+                self.sig_manifold_changed.emit(txt.strip())
+
+        def _update_go_button_label(self) -> None:
+            if not hasattr(self, "btn_go"):
+                return
+            label = self.combo_manifold.currentText().strip() or "DALIA"
+            ready = bool(self._rules_raw) and setup_is_complete(self._config_dir, label)
+            self.btn_go.setText("Start manual check" if ready else "Continue to camera setup")
 
         def _refill_rules_combo(self) -> None:
             self.combo_rule.blockSignals(True)
@@ -2082,6 +2103,7 @@ if HAS_PYQT6:
                 self.combo_rule.addItem("(no rules for this face)", userData=None)
             self.combo_rule.blockSignals(False)
             self._refresh_rule_preview()
+            self._update_go_button_label()
 
         def _refresh_rule_preview(self) -> None:
             c = theme_tokens()
@@ -2439,20 +2461,35 @@ if HAS_PYQT6:
                 self.lbl_roi_status.setStyleSheet(
                     f"color: {c['text_secondary'] if not missing else c['signal_warn']}; font-family: 'Cascadia Mono', monospace; font-size: 11.5px;"
                 )
-                self.lbl_rules_status.setText(f"{len(rules)} rules loaded ({folder})")
-
-                status_color = c["pass"] if not missing else c["warn"]
-                status_txt = (
-                    "All required rule holes have ROIs"
-                    if not missing
-                    else f"{len(missing)} rule hole(s) still need ROI placement"
+                self.lbl_rules_status.setText(
+                    f"{len(rules)} rules loaded ({folder})"
+                    if rules
+                    else f"0 rules — load or add connections ({folder})"
                 )
+                self.lbl_rules_status.setStyleSheet(
+                    f"color: {c['text_secondary'] if rules else c['signal_warn']}; font-family: 'Cascadia Mono', monospace; font-size: 11.5px;"
+                )
+
+                if not rules:
+                    status_color = c["warn"]
+                    status_txt = "No connectivity rules loaded — open Hole connections first"
+                elif not missing:
+                    status_color = c["pass"]
+                    status_txt = "All required rule holes have ROIs"
+                else:
+                    status_color = c["warn"]
+                    status_txt = f"{len(missing)} rule hole(s) still need ROI placement"
                 self.readiness_lbl.setText(
                     f"<b>{manifold} Readiness ({len(rules)} rules)</b> — "
                     f"<span style='color:{status_color};font-weight:600'>{status_txt}</span><br>"
                     + " &nbsp;·&nbsp; ".join(face_chips)
                 )
-                if missing:
+                if not rules:
+                    self._pf_text.setText(
+                        "This manifold has 0 connectivity rules. Click 'Edit connections…' to load an Excel/CSV sheet or add rules before continuing."
+                    )
+                    self.preflight_infobar.show()
+                elif missing:
                     self._pf_text.setText(
                         f"{len(missing)} rule hole(s) do not have a placed ROI ellipse yet. "
                         "Place ROIs before starting, or continue anyway."
@@ -2683,6 +2720,7 @@ if HAS_PYQT6:
             self.manifold_page.sig_open_camera_setup.connect(self._on_manifold_open_setup)
             self.manifold_page.sig_back.connect(self._on_manifold_back)
             self.manifold_page.sig_add_manifold.connect(self._on_add_manifold)
+            self.manifold_page.sig_manifold_changed.connect(self._on_active_manifold_preview_changed)
             self.stacked_widget.addWidget(self.manifold_page)
 
             # Stack 2: Manual Setup (Single Rule & Required Job Details)
@@ -2691,6 +2729,7 @@ if HAS_PYQT6:
             self.manual_setup_page.sig_back.connect(self._on_manual_setup_back)
             self.manual_setup_page.sig_add_manifold.connect(self._on_add_manifold)
             self.manual_setup_page.sig_open_camera_setup.connect(self._on_manual_open_setup)
+            self.manual_setup_page.sig_manifold_changed.connect(self._on_active_manifold_preview_changed)
             self.stacked_widget.addWidget(self.manual_setup_page)
 
             _mlabels = manifold_labels(cdir_init)
@@ -3145,6 +3184,14 @@ if HAS_PYQT6:
                 return True
             cdir = self.config_dir or os.path.join(self.project_root, "config")
             target = manifold or self.selected_manifold
+            if target:
+                folder = manifold_folder_for_label(target, cdir)
+                if not folder:
+                    return True
+                from config_loader import connectivity_rules_path_ok
+                ok_rules, _ = connectivity_rules_path_ok(cdir, folder)
+                if not ok_rules:
+                    return True
             return not setup_is_complete(cdir, target)
 
         def _go_live_or_prep(self, manifold: str, prep_back: int) -> None:
@@ -3241,11 +3288,23 @@ if HAS_PYQT6:
             if dlg.created_label:
                 self.refresh_manifold_labels(dlg.created_label)
 
+        def _on_active_manifold_preview_changed(self, manifold: str) -> None:
+            m = (manifold or "").strip()
+            if not m:
+                return
+            self.selected_manifold = m
+            self._update_status_bar()
+            self._refresh_start_page_status()
+
         def refresh_manifold_labels(self, select: Optional[str] = None) -> None:
             cdir = self.config_dir or os.path.join(self.project_root, "config")
             labels = manifold_labels(cdir)
             self.manifold_page.set_manifold_items(labels, select)
             self.manual_setup_page.set_manifold_items(labels, select)
+            if select:
+                self.selected_manifold = select
+            self._update_status_bar()
+            self._refresh_start_page_status()
 
         def _on_manual_setup_back(self) -> None:
             self.stacked_widget.setCurrentIndex(0)
@@ -3298,8 +3357,23 @@ if HAS_PYQT6:
             cdir = self.config_dir or os.path.join(self.project_root, "config")
             try:
                 from connectivity_rules_io import load_rules_file, roi_names_by_face, unknown_holes_vs_rois
-                folder = manifold_folder_for_label(m, cdir) or "DALIA"
+                folder = manifold_folder_for_label(m, cdir)
+                if not folder:
+                    QMessageBox.warning(
+                        self,
+                        "Manifold not found",
+                        f"Manifold '{m}' is not registered in config/manifolds_registry.json.",
+                    )
+                    return
                 rules = load_rules_file(os.path.join(cdir, folder, "connectivity_rules.json"))
+                if not rules:
+                    QMessageBox.warning(
+                        self,
+                        "No hole connections",
+                        f"Manifold '{m}' has 0 connectivity rules.\n\n"
+                        "Click 'Edit connections…' to load an Excel/CSV sheet or add rules before starting live inspection.",
+                    )
+                    return
                 rois = roi_names_by_face(cdir, folder)
                 missing = unknown_holes_vs_rois(rules, rois)
                 if missing:
@@ -3313,7 +3387,7 @@ if HAS_PYQT6:
                         + "\n".join(lines)
                         + "\n\nContinue to live inspection anyway?",
                         QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                        QMessageBox.StandardButton.Yes,
+                        QMessageBox.StandardButton.No,
                     )
                     if ans != QMessageBox.StandardButton.Yes:
                         return

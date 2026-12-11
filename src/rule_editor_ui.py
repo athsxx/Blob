@@ -22,15 +22,17 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import Qt
 
-from config_loader import manifold_folder_for_label
+from config_loader import manifold_folder_for_label, slug_manifold_folder_id
 from logic_engine import parse_face_to_faces
 from session_overlay import SessionBusyOverlay
 from ui_theme import build_stylesheet, get_theme, theme_tokens
 from connectivity_rules_io import (
+    INSPECTION_WORKBOOK_NAME,
     ConnectionRow,
     RoiAlignPlan,
     RulesDiff,
     apply_roi_alignment,
+    canonical_hole_key,
     carry_manual_checks,
     diff_rules,
     format_diff,
@@ -40,8 +42,8 @@ from connectivity_rules_io import (
     merge_connection_rows,
     normalize_hole_id,
     normalize_input_face,
+    normalize_output_face,
     pair_exit_holes_and_faces,
-    parse_spreadsheet,
     plan_roi_alignment,
     roi_names_by_face,
     rules_from_spreadsheet,
@@ -49,6 +51,7 @@ from connectivity_rules_io import (
     split_cell_list,
     uniquify_rule_ids,
     validate_rules,
+    write_connections_workbook,
     write_tree_workbook,
 )
 
@@ -112,7 +115,11 @@ class RuleEditorDialog(QDialog):
         super().__init__(parent)
         self._manifold = manifold
         self._config_dir = config_dir
-        self._folder = manifold_folder_for_label(manifold, config_dir) or "DALIA"
+        resolved_folder = manifold_folder_for_label(manifold, config_dir)
+        self._folder = resolved_folder or (
+            "DALIA" if str(manifold).strip().upper() == "DALIA" else slug_manifold_folder_id(manifold)
+        )
+        self._apply_legacy_aliases = self._folder.strip().upper() == "DALIA"
         self._path = os.path.normpath(
             os.path.join(config_dir, self._folder, "connectivity_rules.json")
         )
@@ -303,11 +310,17 @@ class RuleEditorDialog(QDialog):
         return rows
 
     def _rules_from_table(self) -> List[Dict[str, Any]]:
-        return merge_connection_rows(self._rows_from_table())
+        return merge_connection_rows(
+            self._rows_from_table(),
+            apply_legacy_aliases=self._apply_legacy_aliases,
+        )
 
     def _fill_from_rules(self, rules: List[Dict[str, Any]]) -> None:
         self.table.setRowCount(0)
-        sheet_rows = inspection_rows_from_rules(rules)
+        sheet_rows = inspection_rows_from_rules(
+            rules,
+            apply_legacy_aliases=self._apply_legacy_aliases,
+        )
         if not sheet_rows:
             self._add_row()
             return
@@ -323,7 +336,7 @@ class RuleEditorDialog(QDialog):
                 "Add at least one insert hole and one light-out hole first.",
             )
             return
-        start = os.path.join(self._config_dir, self._folder, "manifold_inspection.xlsx")
+        start = os.path.join(self._config_dir, self._folder, INSPECTION_WORKBOOK_NAME)
         path, _ = QFileDialog.getSaveFileName(
             self,
             "Save spreadsheet",
@@ -335,7 +348,7 @@ class RuleEditorDialog(QDialog):
         if not path.lower().endswith(".xlsx"):
             path += ".xlsx"
         try:
-            write_tree_workbook(path, rules)
+            write_tree_workbook(path, rules, apply_legacy_aliases=self._apply_legacy_aliases)
         except Exception as exc:
             QMessageBox.warning(self, "Save spreadsheet", str(exc))
             return
@@ -360,23 +373,27 @@ class RuleEditorDialog(QDialog):
             self._overlay.show_message("Loading spreadsheet", "Parsing hole connections…")
             QApplication.processEvents()
         try:
-            parsed = parse_spreadsheet(path)
-            if parsed.errors and not parsed.rows:
-                if hasattr(self, "_overlay") and self._overlay is not None:
-                    self._overlay.clear()
-                QMessageBox.warning(
-                    self,
-                    "Load spreadsheet",
-                    "\n".join(parsed.errors),
-                )
-                return
-            rules, parsed = rules_from_spreadsheet(path)
-            rules = carry_manual_checks(self._old_rules, rules)
+            rules, parsed = rules_from_spreadsheet(
+                path,
+                apply_legacy_aliases=self._apply_legacy_aliases,
+            )
             if parsed.errors and not rules:
                 if hasattr(self, "_overlay") and self._overlay is not None:
                     self._overlay.clear()
                 QMessageBox.warning(self, "Load spreadsheet", "\n".join(parsed.errors))
                 return
+            if not rules:
+                if hasattr(self, "_overlay") and self._overlay is not None:
+                    self._overlay.clear()
+                QMessageBox.warning(
+                    self,
+                    "Load spreadsheet",
+                    "The selected spreadsheet contains no usable hole connection rows.",
+                )
+                return
+            # Only carry over previous Manual flags if the imported sheet has no Manual column.
+            if "execution" not in parsed.mapped:
+                rules = carry_manual_checks(self._old_rules, rules)
             diff, plan = self._diff_with_roi_plan(rules, parsed.source_row_count)
         finally:
             if hasattr(self, "_overlay") and self._overlay is not None:
@@ -410,7 +427,7 @@ class RuleEditorDialog(QDialog):
             )
             return
         rules = self._rules_from_table()
-        errors = validate_rules(rules)
+        errors = validate_rules(rules, apply_legacy_aliases=self._apply_legacy_aliases)
         if errors:
             QMessageBox.warning(self, "Hole connections", "\n".join(errors[:12]))
             return
@@ -420,16 +437,29 @@ class RuleEditorDialog(QDialog):
         typed_new = []
         seen_new = set()
         for row in self._rows_from_table():
-            face = normalize_input_face(row.input_face)
-            hole = normalize_hole_id(row.input_hole)
-            letters = parse_face_to_faces(face) or ["A"]
-            known = set()
-            for letter in letters:
-                known.update(self._hole_choices(letter))
-            label = f"Face {face}: {hole}"
-            if hole and hole not in known and label not in seen_new:
-                seen_new.add(label)
-                typed_new.append(label)
+            checks = [
+                (
+                    normalize_input_face(row.input_face),
+                    normalize_hole_id(row.input_hole, apply_legacy_aliases=self._apply_legacy_aliases),
+                ),
+                (
+                    normalize_output_face(row.output_face),
+                    normalize_hole_id(row.output_hole, apply_legacy_aliases=self._apply_legacy_aliases),
+                ),
+            ]
+            for face, hole in checks:
+                if not hole:
+                    continue
+                letters = parse_face_to_faces(face) or ["A"]
+                known_raw = set()
+                for letter in letters:
+                    known_raw.update(self._hole_choices(letter))
+                known_keys = {canonical_hole_key(k) for k in known_raw if canonical_hole_key(k)}
+                ckey = canonical_hole_key(hole)
+                label = f"Face {face}: {hole}"
+                if hole not in known_raw and (not ckey or ckey not in known_keys) and label not in seen_new:
+                    seen_new.add(label)
+                    typed_new.append(label)
         if typed_new:
             go = QMessageBox.question(
                 self,
@@ -471,13 +501,19 @@ class RuleEditorDialog(QDialog):
         diff: RulesDiff,
         plan: Optional[RoiAlignPlan] = None,
     ) -> None:
+        clean_rules = uniquify_rule_ids(rules, apply_legacy_aliases=self._apply_legacy_aliases)
         try:
-            save_rules_atomic(self._path, uniquify_rule_ids(rules), backup=True)
+            save_rules_atomic(
+                self._path,
+                clean_rules,
+                backup=True,
+                apply_legacy_aliases=self._apply_legacy_aliases,
+            )
         except Exception as exc:
             QMessageBox.critical(self, "Hole connections", f"Could not write:\n{self._path}\n{exc}")
             return
         if plan is None:
-            plan = plan_roi_alignment(self._config_dir, self._folder, rules)
+            plan = plan_roi_alignment(self._config_dir, self._folder, clean_rules)
         try:
             apply_roi_alignment(plan)
         except Exception as exc:
@@ -487,7 +523,17 @@ class RuleEditorDialog(QDialog):
                 f"Saved connections, but hole rings could not be updated:\n{exc}",
             )
             return
-        self._old_rules = uniquify_rule_ids(rules)
+        workbook_note = ""
+        workbook_path = os.path.join(self._config_dir, self._folder, INSPECTION_WORKBOOK_NAME)
+        try:
+            write_connections_workbook(
+                workbook_path,
+                clean_rules,
+                apply_legacy_aliases=self._apply_legacy_aliases,
+            )
+        except Exception as exc:
+            workbook_note = f"\n\nNote: Could not sync {INSPECTION_WORKBOOK_NAME} (is it open in Excel?): {exc}"
+        self._old_rules = clean_rules
         self._roi_names = roi_names_by_face(self._config_dir, self._folder)
         self.saved = True
         extra = ""
@@ -500,6 +546,6 @@ class RuleEditorDialog(QDialog):
             "Hole connections",
             f"Saved {diff.new_count} connections.\n"
             f"Guided steps: {diff.guided_after}."
-            f"{extra}",
+            f"{extra}{workbook_note}",
         )
         self.accept()

@@ -204,7 +204,7 @@ def _nfc(text: str) -> str:
     return unicodedata.normalize("NFC", str(text or ""))
 
 
-def normalize_hole_id(raw: Any) -> str:
+def normalize_hole_id(raw: Any, apply_legacy_aliases: bool = True) -> str:
     """Sheet form. Sections are ``SEC. T1-T1``. ``T1`` does not become ``T-T``."""
     text = _nfc(raw).strip()
     if not text:
@@ -212,12 +212,21 @@ def normalize_hole_id(raw: Any) -> str:
     # Repair Windows cp1252 UTF-8 mojibake for Ø/ø (0xC3 0x98 -> Ã˜, 0xC3 0xB8 -> Ã¸)
     text = text.replace("Ã˜", "Ø").replace("Ã¸", "Ø").replace("Ã\x98", "Ø")
     text = text.replace("ø", "Ø").replace("Ø".lower(), "Ø")
-    text = text.replace("phi", "Ø").replace("PHI", "Ø")
     text = " ".join(text.replace("\n", " ").split())
     text = text.upper()
+    # Normalize DIA / PHI diameter prefixes and spaces after Ø before digits (e.g. DIA 4 -> Ø4)
+    text = re.sub(r"\b(?:DIA|PHI)\.?\s*(?=\d)", "Ø", text)
+    text = re.sub(r"Ø\s+(?=\d)", "Ø", text)
     text = re.sub(r"\(\s*", "(", text)
     text = re.sub(r"\s*\)", ")", text)
     text = re.sub(r"\s+", " ", text).strip()
+    if not apply_legacy_aliases:
+        if re.match(r"^SEC\.?\s+", text):
+            body = re.sub(r"^SEC\.?\s*", "", text)
+            body = re.sub(r"\s*-\s*", "-", body)
+            body = re.sub(r"\s+", " ", body).strip()
+            return f"SEC. {body}"
+        return text
     text = text.replace("Ø9.14 (SR. NO. 426) - A", "Ø9.14 (SR. NO. 426 - A)")
     text = text.replace("Ø9.14 (SR. NO. 426) - B", "Ø9.14 (SR. NO. 426 - B)")
     if text == "Ø4 (OVAL HOLE)":
@@ -291,10 +300,13 @@ def normalize_output_face(raw: Any) -> str:
         if len(letters) == 1:
             return letters[0]
         if len(letters) >= 2:
+            if letters[0] == letters[1]:
+                return letters[0]
             pair = _FACE_PAIR.get(frozenset(letters[:2]))
             if pair:
                 return pair
-            known = f"{letters[0]}_{letters[1]}"
+            ordered = sorted(letters[:2])
+            known = f"{ordered[0]}_{ordered[1]}"
             or_form = f"{letters[0]}_OR_{letters[1]}"
             if known in OUTPUT_FACE_CHOICES:
                 return known
@@ -411,15 +423,15 @@ def normalize_execution(raw: Any) -> str:
     return "auto"
 
 
-def canonical_rule(rule: Dict[str, Any]) -> Dict[str, Any]:
+def canonical_rule(rule: Dict[str, Any], apply_legacy_aliases: bool = True) -> Dict[str, Any]:
     inp = rule.get("input") or {}
     face = normalize_input_face(inp.get("face", ""))
-    hole = normalize_hole_id(inp.get("hole_id", ""))
+    hole = normalize_hole_id(inp.get("hole_id", ""), apply_legacy_aliases=apply_legacy_aliases)
     outputs: List[Dict[str, Any]] = []
     seen = set()
     for out in rule.get("expected_outputs") or []:
         oface = normalize_output_face(out.get("face", ""))
-        ohole = normalize_hole_id(out.get("hole_id", ""))
+        ohole = normalize_hole_id(out.get("hole_id", ""), apply_legacy_aliases=apply_legacy_aliases)
         key = (oface, ohole)
         if not oface or not ohole or key in seen:
             continue
@@ -445,14 +457,17 @@ def canonical_rule(rule: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def merge_connection_rows(rows: Sequence[ConnectionRow]) -> List[Dict[str, Any]]:
+def merge_connection_rows(
+    rows: Sequence[ConnectionRow],
+    apply_legacy_aliases: bool = True,
+) -> List[Dict[str, Any]]:
     grouped: Dict[Tuple[str, str], Dict[str, Any]] = {}
     order: List[Tuple[str, str]] = []
     for row in rows:
         face = normalize_input_face(row.input_face)
-        hole = normalize_hole_id(row.input_hole)
+        hole = normalize_hole_id(row.input_hole, apply_legacy_aliases=apply_legacy_aliases)
         oface = normalize_output_face(row.output_face)
-        ohole = normalize_hole_id(row.output_hole)
+        ohole = normalize_hole_id(row.output_hole, apply_legacy_aliases=apply_legacy_aliases)
         if not face or not hole or not oface or not ohole:
             continue
         key = (face, hole)
@@ -479,7 +494,7 @@ def merge_connection_rows(rows: Sequence[ConnectionRow]) -> List[Dict[str, Any]]
         if row.logic:
             grouped[key]["logic"] = _logic(row.logic)
     rules = [grouped[k] for k in order]
-    return uniquify_rule_ids(rules)
+    return uniquify_rule_ids(rules, apply_legacy_aliases=apply_legacy_aliases)
 
 
 def rules_to_connection_rows(rules: Sequence[Dict[str, Any]]) -> List[ConnectionRow]:
@@ -504,12 +519,15 @@ def rules_to_connection_rows(rules: Sequence[Dict[str, Any]]) -> List[Connection
     return rows
 
 
-def uniquify_rule_ids(rules: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def uniquify_rule_ids(
+    rules: Sequence[Dict[str, Any]],
+    apply_legacy_aliases: bool = True,
+) -> List[Dict[str, Any]]:
     """One rule_id per rule. Same input hole already merged; suffix only on true collisions."""
     used: Dict[str, int] = {}
     out: List[Dict[str, Any]] = []
     for rule in rules:
-        canon = canonical_rule(rule)
+        canon = canonical_rule(rule, apply_legacy_aliases=apply_legacy_aliases)
         rid = canon["rule_id"] or make_rule_id(
             canon["input"]["face"], canon["input"]["hole_id"]
         )
@@ -530,11 +548,14 @@ def duplicate_rule_ids(rules: Sequence[Dict[str, Any]]) -> List[str]:
     return [rid for rid, n in counts.items() if n > 1]
 
 
-def validate_rules(rules: Sequence[Dict[str, Any]]) -> List[str]:
+def validate_rules(
+    rules: Sequence[Dict[str, Any]],
+    apply_legacy_aliases: bool = True,
+) -> List[str]:
     errors: List[str] = []
     seen_ids: Set[str] = set()
     for i, raw in enumerate(rules or [], start=1):
-        rule = canonical_rule(raw)
+        rule = canonical_rule(raw, apply_legacy_aliases=apply_legacy_aliases)
         rid = rule["rule_id"]
         face = rule["input"]["face"]
         hole = rule["input"]["hole_id"]
@@ -935,11 +956,16 @@ def format_diff(diff: RulesDiff) -> str:
     return "\n".join(lines)
 
 
-def save_rules_atomic(path: str, rules: Sequence[Dict[str, Any]], backup: bool = True) -> str:
-    errors = validate_rules(rules)
+def save_rules_atomic(
+    path: str,
+    rules: Sequence[Dict[str, Any]],
+    backup: bool = True,
+    apply_legacy_aliases: bool = True,
+) -> str:
+    errors = validate_rules(rules, apply_legacy_aliases=apply_legacy_aliases)
     if errors:
         raise ValueError("\n".join(errors))
-    payload = {"rules": uniquify_rule_ids(rules)}
+    payload = {"rules": uniquify_rule_ids(rules, apply_legacy_aliases=apply_legacy_aliases)}
     path = os.path.abspath(path)
     directory = os.path.dirname(path)
     os.makedirs(directory, exist_ok=True)
@@ -1025,7 +1051,11 @@ def _cell(row: Sequence[Any], index: Optional[int]) -> str:
     return str(val).strip()
 
 
-def _rows_from_table(headers: Sequence[str], data_rows: Sequence[Sequence[Any]]) -> SpreadsheetParse:
+def _rows_from_table(
+    headers: Sequence[str],
+    data_rows: Sequence[Sequence[Any]],
+    apply_legacy_aliases: bool = True,
+) -> SpreadsheetParse:
     parsed = SpreadsheetParse(headers=[str(h) for h in headers])
     mapped, extras = _map_headers(headers)
     parsed.mapped = mapped
@@ -1110,8 +1140,11 @@ def _rows_from_table(headers: Sequence[str], data_rows: Sequence[Sequence[Any]])
         input_face = raw_face
         exit_pairs = list(exits) + extra_exits
         input_hole = _insert_for_passage(
-            normalize_hole_id(inserts[0]),
-            [normalize_hole_id(hole) for hole, _face in exit_pairs],
+            normalize_hole_id(inserts[0], apply_legacy_aliases=apply_legacy_aliases),
+            [
+                normalize_hole_id(hole, apply_legacy_aliases=apply_legacy_aliases)
+                for hole, _face in exit_pairs
+            ],
         )
         for hole, face in exit_pairs:
             parsed.rows.append(ConnectionRow(
@@ -1142,7 +1175,7 @@ def _find_header_row(rows: Sequence[Sequence[Any]]) -> Tuple[int, List[str]]:
     return best_i, best_headers
 
 
-def parse_csv_file(path: str) -> SpreadsheetParse:
+def parse_csv_file(path: str, apply_legacy_aliases: bool = True) -> SpreadsheetParse:
     with open(path, "r", encoding="utf-8-sig", newline="") as f:
         reader = csv.reader(f)
         rows = [list(r) for r in reader]
@@ -1151,12 +1184,12 @@ def parse_csv_file(path: str) -> SpreadsheetParse:
         parsed.errors.append("Spreadsheet is empty.")
         return parsed
     header_i, headers = _find_header_row(rows)
-    parsed = _rows_from_table(headers, rows[header_i + 1 :])
+    parsed = _rows_from_table(headers, rows[header_i + 1 :], apply_legacy_aliases=apply_legacy_aliases)
     parsed.skipped_title_rows = header_i
     return parsed
 
 
-def parse_xlsx_file(path: str) -> SpreadsheetParse:
+def parse_xlsx_file(path: str, apply_legacy_aliases: bool = True) -> SpreadsheetParse:
     try:
         import openpyxl
     except ImportError as exc:
@@ -1185,7 +1218,7 @@ def parse_xlsx_file(path: str) -> SpreadsheetParse:
         parsed.errors.append("Spreadsheet is empty.")
         return parsed
     header_i, headers = _find_header_row(rows)
-    parsed = _rows_from_table(headers, rows[header_i + 1 :])
+    parsed = _rows_from_table(headers, rows[header_i + 1 :], apply_legacy_aliases=apply_legacy_aliases)
     parsed.skipped_title_rows = header_i
     return parsed
 
@@ -1197,11 +1230,14 @@ def _sheet_face(face: str) -> str:
     return text.replace("_", "-")
 
 
-def inspection_rows_from_rules(rules: Sequence[Dict[str, Any]]) -> List[Dict[str, str]]:
+def inspection_rows_from_rules(
+    rules: Sequence[Dict[str, Any]],
+    apply_legacy_aliases: bool = True,
+) -> List[Dict[str, str]]:
     """One row per insert, in the same columns as the inspection sheet."""
     rows: List[Dict[str, str]] = []
-    for rule in uniquify_rule_ids(rules or []):
-        canon = canonical_rule(rule)
+    for rule in uniquify_rule_ids(rules or [], apply_legacy_aliases=apply_legacy_aliases):
+        canon = canonical_rule(rule, apply_legacy_aliases=apply_legacy_aliases)
         insert = canon["input"]["hole_id"]
         if not insert:
             continue
@@ -1217,7 +1253,12 @@ def inspection_rows_from_rules(rules: Sequence[Dict[str, Any]]) -> List[Dict[str
     return rows
 
 
-def write_connections_workbook(path: str, rules: Sequence[Dict[str, Any]]) -> str:
+def write_connections_workbook(
+    path: str,
+    rules: Sequence[Dict[str, Any]],
+    *,
+    apply_legacy_aliases: bool = True,
+) -> str:
     """The inspection sheet: one row per insert, Manual, Insert Rod, View, For Inspection, View."""
     try:
         import openpyxl
@@ -1261,26 +1302,31 @@ def write_connections_workbook(path: str, rules: Sequence[Dict[str, Any]]) -> st
             allow_blank=True,
             showDropDown=False,
         )
+        dv_manual.errorStyle = "warning"
         dv_manual.promptTitle = "Manual Check"
-        dv_manual.prompt = "Leave blank for automatic camera detection, or select YES for operator Pass/Fail."
+        dv_manual.prompt = "Leave blank for automatic camera detection (2.0 s dwell / 60 s timeout), or select YES for operator Pass/Fail (no timer)."
         sheet.add_data_validation(dv_manual)
-        dv_manual.add("A2:A200")
+        dv_manual.add("A2:A500")
 
         dv_view = DataValidation(
             type="list",
-            formula1='"A,B,C,D,E,F,A-E,A-F,B-C,C-F,B or D"',
+            formula1='"A,B,C,D,E,F,A-E,A-F,B-C,C-F"',
             allow_blank=True,
             showDropDown=False,
         )
-        dv_view.promptTitle = "Camera Face (View)"
-        dv_view.prompt = "Single face (A..F) or compound face if visible on two cameras (A-E, A-F, C-F)."
+        dv_view.errorStyle = "warning"
+        dv_view.promptTitle = "Insert Camera Face (View)"
+        dv_view.prompt = "Single face (A–F) or two-camera pair (e.g. A-E, A-F, B-C, C-F, or any custom pair like A-B)."
         sheet.add_data_validation(dv_view)
-        dv_view.add("C2:C200")
+        dv_view.add("C2:C500")
     except Exception:
         pass
 
     manual_fill = PatternFill("solid", fgColor="FCE4D6")
-    for row_i, item in enumerate(inspection_rows_from_rules(rules), start=2):
+    for row_i, item in enumerate(
+        inspection_rows_from_rules(rules, apply_legacy_aliases=apply_legacy_aliases),
+        start=2,
+    ):
         values = [
             item["manual"],
             item["insert"],
@@ -1302,28 +1348,27 @@ def write_connections_workbook(path: str, rules: Sequence[Dict[str, Any]]) -> st
         sheet.column_dimensions[get_column_letter(index)].width = width
 
     how = wb.create_sheet("HOW TO FILL")
-    how["A1"] = "Standard manifold inspection sheet"
+    how["A1"] = "Standard Manifold Inspection Sheet — Filling SOP"
     how["A1"].font = Font(bold=True, size=16, name="Calibri")
     lines = [
-        "Use the HOLE OPEN sheet. One row is one hole the rod goes into.",
-        "Insert Rod is the hole name. The first View is the camera face (A, or C-F when both cameras see it).",
-        "For Inspection lists every hole that must light, separated by commas.",
-        "The second View lists the face for each of those holes, in the same order, separated by commas.",
-        "If one face covers every hole in the list, write that face once.",
-        "Manual: write YES to run that hole at the end. The operator presses Pass or Fail. There is no timer.",
-        "Leave Manual blank and the cameras decide.",
-        "Do not add LENGTH rows or a Mock Up column. Those are not rules.",
-        "Section holes are written SEC. T1-T1 — SEC, a full stop, a space, then the section. ALL CAPS.",
-        "Diameter holes can be written with Ø, DIA, or PHI (e.g. Ø4 (ROUND HOLE) or DIA 4 (ROUND HOLE)).",
-        "Example: Insert Rod A14, View A-F, For Inspection SEC. M-M, A13, View B, B.",
-        "A new manifold starts from a blank copy of this workbook plus an empty rules file.",
-        "In the app: Hole connections -> Load spreadsheet -> Save, then Place hole ROIs for each face A-F.",
+        "1. SHEET & COLUMNS: Fill the HOLE OPEN tab. Keep Row 1 headers unchanged: Manual | Insert Rod | View | For Inspection | View.",
+        "2. ONE ROW PER INSERT: Each row defines one laser insertion hole (Insert Rod) and its camera face (first View: A–F, or two-camera pair like A-F / C-F / A-B).",
+        "3. MULTIPLE OUTPUT HOLES: List every hole that must light up in For Inspection, separated by commas (e.g. SEC. M-M, A13).",
+        "4. OUTPUT FACES (SECOND VIEW): List the matching face for each output hole in the same order, separated by commas (e.g. B, C). If all outputs share one face, write that face once (e.g. B). For alternative output faces, write B or D.",
+        "5. CONTINUATION ROWS: To split outputs across multiple rows for the same insert hole, leave Insert Rod and the first View blank on the next row; they carry forward automatically.",
+        "6. HOLE NAMING: Use ALL CAPS. Write section holes as SEC. T1-T1 (SEC, full stop, space, section). Write diameter holes with Ø, DIA, or PHI — all normalize to Ø (e.g. DIA 4 (ROUND HOLE) -> Ø4 (ROUND HOLE)).",
+        "7. AUTOMATIC VS MANUAL: Leave Manual blank for automatic camera verification (2.0 s continuous laser dwell, 60 s step timeout). Write YES in Manual to run that step at the end for operator Pass/Fail with no timer.",
+        "8. WHAT TO AVOID: Do not add LENGTH rows, Mock Up columns, or two conflicting multi-hole lists for the same Insert Rod + View (conflicting duplicates are skipped on import).",
+        "9. EXAMPLE ROW: Manual=(blank) | Insert Rod=A14 | View=A-F | For Inspection=SEC. M-M, A13 | View=B",
+        "10. ONBOARDING IN THE APP (RECOMMENDED): Save this filled .xlsx (or .csv) -> click 'New manifold' -> select 'Import filled sheet (.xlsx / .csv)' -> Create manifold -> click '2. Place Hole ROIs (Faces A–F)'.",
+        "11. ONBOARDING FROM BLANK: In 'New manifold', choose 'Blank standard sheet' -> Create manifold -> '1. Edit / Load Hole Connections' -> Save -> '2. Place Hole ROIs (Faces A–F)'. Live inspection requires at least 1 saved rule.",
     ]
     for index, line in enumerate(lines, start=3):
         how.cell(index, 1, line)
-        how.cell(index, 1).font = Font(name="Calibri", size=12)
+        how.cell(index, 1).font = Font(name="Calibri", size=11)
         how.cell(index, 1).alignment = Alignment(wrap_text=True, vertical="center")
-    how.column_dimensions["A"].width = 120
+        how.row_dimensions[index].height = 24
+    how.column_dimensions["A"].width = 128
 
     path = os.path.abspath(path)
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
@@ -1331,17 +1376,22 @@ def write_connections_workbook(path: str, rules: Sequence[Dict[str, Any]]) -> st
     return path
 
 
-def write_tree_workbook(path: str, rules: Sequence[Dict[str, Any]]) -> str:
+def write_tree_workbook(
+    path: str,
+    rules: Sequence[Dict[str, Any]],
+    *,
+    apply_legacy_aliases: bool = True,
+) -> str:
     """Older name. Writes the one-row sheet."""
-    return write_connections_workbook(path, rules)
+    return write_connections_workbook(path, rules, apply_legacy_aliases=apply_legacy_aliases)
 
 
-def parse_spreadsheet(path: str) -> SpreadsheetParse:
+def parse_spreadsheet(path: str, apply_legacy_aliases: bool = True) -> SpreadsheetParse:
     ext = os.path.splitext(path)[1].lower()
     if ext in {".xlsx", ".xlsm"}:
-        return parse_xlsx_file(path)
+        return parse_xlsx_file(path, apply_legacy_aliases=apply_legacy_aliases)
     if ext in {".csv", ".txt"}:
-        return parse_csv_file(path)
+        return parse_csv_file(path, apply_legacy_aliases=apply_legacy_aliases)
     parsed = SpreadsheetParse()
     parsed.errors.append(f"Unsupported file type {ext}. Use .xlsx or .csv.")
     return parsed
@@ -1349,6 +1399,7 @@ def parse_spreadsheet(path: str) -> SpreadsheetParse:
 
 def without_conflicting_inputs(
     rows: Sequence[ConnectionRow],
+    apply_legacy_aliases: bool = True,
 ) -> Tuple[List[ConnectionRow], List[str]]:
     """Drop an insert whose sheet gives two different comma lists.
 
@@ -1357,10 +1408,16 @@ def without_conflicting_inputs(
     """
     by_key: Dict[Tuple[str, str], Dict[int, Set[Tuple[str, str]]]] = {}
     for row in rows:
-        key = (normalize_input_face(row.input_face), normalize_hole_id(row.input_hole))
+        key = (
+            normalize_input_face(row.input_face),
+            normalize_hole_id(row.input_hole, apply_legacy_aliases=apply_legacy_aliases),
+        )
         src = row.source_row if row.source_row is not None else id(row)
         by_key.setdefault(key, {}).setdefault(src, set()).add(
-            (normalize_output_face(row.output_face), normalize_hole_id(row.output_hole))
+            (
+                normalize_output_face(row.output_face),
+                normalize_hole_id(row.output_hole, apply_legacy_aliases=apply_legacy_aliases),
+            )
         )
     blocked: Set[Tuple[str, str]] = set()
     notes: List[str] = []
@@ -1376,7 +1433,10 @@ def without_conflicting_inputs(
             )
     kept = [
         row for row in rows
-        if (normalize_input_face(row.input_face), normalize_hole_id(row.input_hole)) not in blocked
+        if (
+            normalize_input_face(row.input_face),
+            normalize_hole_id(row.input_hole, apply_legacy_aliases=apply_legacy_aliases),
+        ) not in blocked
     ]
     return kept, notes
 
@@ -1402,14 +1462,17 @@ def carry_manual_checks(
     return kept
 
 
-def rules_from_spreadsheet(path: str) -> Tuple[List[Dict[str, Any]], SpreadsheetParse]:
-    parsed = parse_spreadsheet(path)
+def rules_from_spreadsheet(
+    path: str,
+    apply_legacy_aliases: bool = True,
+) -> Tuple[List[Dict[str, Any]], SpreadsheetParse]:
+    parsed = parse_spreadsheet(path, apply_legacy_aliases=apply_legacy_aliases)
     if parsed.errors and not parsed.rows:
         return [], parsed
-    kept, notes = without_conflicting_inputs(parsed.rows)
+    kept, notes = without_conflicting_inputs(parsed.rows, apply_legacy_aliases=apply_legacy_aliases)
     parsed.rows = kept
     parsed.errors.extend(notes)
-    rules = merge_connection_rows(kept)
+    rules = merge_connection_rows(kept, apply_legacy_aliases=apply_legacy_aliases)
     return rules, parsed
 
 
@@ -1430,13 +1493,28 @@ def ensure_standard_template(config_dir: str) -> str:
     return path
 
 
-def write_rules_from_workbook(workbook_path: str, rules_path: str) -> int:
+def write_rules_from_workbook(
+    workbook_path: str,
+    rules_path: str,
+    *,
+    allow_empty: bool = False,
+    apply_legacy_aliases: bool = True,
+) -> int:
     """Build connectivity_rules.json from an inspection sheet. The sheet is the source."""
-    rules, parsed = rules_from_spreadsheet(workbook_path)
-    blocking = [err for err in parsed.errors if parsed.rows or "Could not map" in err]
-    if blocking and not rules:
-        raise ValueError("\n".join(parsed.errors) or "The inspection sheet has no usable rows.")
-    save_rules_atomic(rules_path, rules, backup=os.path.isfile(rules_path))
+    rules, parsed = rules_from_spreadsheet(workbook_path, apply_legacy_aliases=apply_legacy_aliases)
+    if parsed.errors and not rules:
+        raise ValueError("\n".join(parsed.errors))
+    if not allow_empty and not rules:
+        raise ValueError(
+            "The selected inspection sheet has no usable rows. "
+            "Fill at least one rule on the HOLE OPEN sheet or choose 'Blank standard sheet'."
+        )
+    save_rules_atomic(
+        rules_path,
+        rules,
+        backup=os.path.isfile(rules_path),
+        apply_legacy_aliases=apply_legacy_aliases,
+    )
     return len(rules)
 
 
@@ -1446,4 +1524,9 @@ def inject_inspection_template(dest_dir: str, config_dir: str) -> int:
     os.makedirs(dest_dir, exist_ok=True)
     dest_sheet = os.path.join(dest_dir, INSPECTION_WORKBOOK_NAME)
     shutil.copy2(src, dest_sheet)
-    return write_rules_from_workbook(dest_sheet, os.path.join(dest_dir, "connectivity_rules.json"))
+    return write_rules_from_workbook(
+        dest_sheet,
+        os.path.join(dest_dir, "connectivity_rules.json"),
+        allow_empty=True,
+        apply_legacy_aliases=False,
+    )

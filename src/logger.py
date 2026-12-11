@@ -25,7 +25,6 @@ SESSIONS_SUBDIR = "sessions"
 REPORT_NAME = "inspection_report.csv"
 SESSION_REPORT_NAME = "inspection_log.csv"
 SESSION_META_NAME = "session_info.json"
-SESSION_BURR_LOG_NAME = "burr_telemetry.jsonl"
 SESSION_SEQ_NAME = "session_seq.json"
 DATE_FMT = "%Y-%m-%d"
 ENGLISH_DAYS = (
@@ -124,7 +123,6 @@ class InspectionLogger:
 
         self._pass_count = 0
         self._fail_count = 0
-        self._warn_count = 0
 
         # Dedicated per-session directory: logs/sessions/YYYY-MM-DD_HHMMSS_S001/
         sessions_root = os.path.join(self.log_dir, SESSIONS_SUBDIR)
@@ -134,7 +132,6 @@ class InspectionLogger:
         os.makedirs(self.session_dir, exist_ok=True)
         self.session_csv_path = os.path.join(self.session_dir, SESSION_REPORT_NAME)
         self.session_meta_path = os.path.join(self.session_dir, SESSION_META_NAME)
-        self.session_burr_log_path = os.path.join(self.session_dir, SESSION_BURR_LOG_NAME)
         self.session_sys_log_path = os.path.join(self.session_dir, "system.log")
 
         self.log_queue: queue.Queue = queue.Queue()
@@ -230,7 +227,6 @@ class InspectionLogger:
             "mode": self._meta.get("mode", ""),
             "pass_count": self._pass_count,
             "fail_count": self._fail_count,
-            "warn_count": self._warn_count,
             "session_csv": self.session_csv_path,
         }
         tmp = self.session_meta_path + ".tmp"
@@ -243,14 +239,12 @@ class InspectionLogger:
             pass
 
     def log_inspection(self, result: Dict[str, Any]):
-        """Log a hole decision. Intensity and eval time are ignored in CSV; burr telemetry writes to sidecar JSONL."""
+        """Log a hole decision to the master and session CSV reports."""
         res_str = str((result or {}).get("result", "")).upper()
         if res_str == "PASS":
             self._pass_count += 1
         elif res_str == "FAIL":
             self._fail_count += 1
-        elif res_str == "WARN":
-            self._warn_count += 1
         self._write_session_meta(status="ACTIVE")
         self.log_queue.put({
             "type": "inspection",
@@ -325,28 +319,6 @@ class InspectionLogger:
         self._append_csv_row(master_csv_path, row)
         # 2. Dedicated per-session log (logs/sessions/<session>/inspection_log.csv)
         self._append_csv_row(self.session_csv_path, row)
-        # 3. Burr telemetry & borescope audit sidecar (preserves strict 15-col CSV)
-        has_burr_payload = (
-            str(data.get("result", "")).upper() == "WARN"
-            or data.get("burr_score") is not None
-            or bool(data.get("burr_reason"))
-            or bool(data.get("output_metrics"))
-            or data.get("decision_source") in ("camera_burr_check", "borescope_confirm")
-        )
-        if has_burr_payload:
-            record = {
-                "timestamp": timestamp.isoformat(timespec="milliseconds"),
-                "session": item.get("session", self.session_id),
-                "manifold": meta.get("manifold", ""),
-                "rule_id": data.get("rule_id", ""),
-                "result": data.get("result", ""),
-                "decision_source": data.get("decision_source", "camera"),
-                "burr_score": data.get("burr_score"),
-                "burr_reason": data.get("burr_reason", ""),
-                "output_metrics": data.get("output_metrics"),
-            }
-            with open(self.session_burr_log_path, "a", encoding="utf-8") as handle:
-                handle.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
 _logger = None

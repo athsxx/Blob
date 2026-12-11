@@ -21,7 +21,6 @@ CAMERAS_FILE = os.path.join(CONFIG_DIR, "cameras.json")
 ROIS_FILE = os.path.join(CONFIG_DIR, "rois.json")
 RULES_FILE = "connectivity_rules.json"
 MANIFOLDS_REGISTRY_FILE = "manifolds_registry.json"
-BURR_BASELINE_FILE = "burr_baseline.json"
 
 # Shipped defaults when registry file is missing or empty
 DEFAULT_MANIFOLD_REGISTRY_ENTRIES: List[Dict[str, str]] = [
@@ -48,8 +47,11 @@ def load_manifold_registry_entries(config_dir: str) -> List[Dict[str, Any]]:
 def save_manifold_registry_entries(config_dir: str, entries: List[Dict[str, Any]]) -> None:
     path = os.path.join(config_dir, MANIFOLDS_REGISTRY_FILE)
     os.makedirs(config_dir, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump({"entries": entries}, f, indent=2)
+    tmp_path = path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump({"entries": entries}, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp_path, path)
 
 
 def manifold_labels(config_dir: str) -> List[str]:
@@ -71,6 +73,8 @@ def list_config_subdirs_with_rules(config_dir: str) -> List[str]:
     if not os.path.isdir(config_dir):
         return out
     for name in sorted(os.listdir(config_dir)):
+        if name.startswith(".") or name.lower() == "template":
+            continue
         p = os.path.join(config_dir, name)
         if os.path.isdir(p) and os.path.isfile(os.path.join(p, "connectivity_rules.json")):
             out.append(name)
@@ -78,16 +82,41 @@ def list_config_subdirs_with_rules(config_dir: str) -> List[str]:
 
 
 def slug_manifold_folder_id(display_name: str) -> str:
-    """Filesystem-safe folder name from a display name."""
-    s = re.sub(r"[^a-zA-Z0-9_-]+", "_", (display_name or "").strip()).strip("_")
-    return s or "Manifold"
+    """Filesystem-safe folder name from a display name (always valid per validate_manifold_folder_id)."""
+    s = re.sub(r"[^a-zA-Z0-9_-]+", "_", (display_name or "").strip())
+    s = re.sub(r"_+", "_", s).strip("_-")
+    if not s or not re.match(r"^[A-Za-z0-9]", s):
+        return "Manifold"
+    return s
+
+
+def unique_manifold_folder_id(config_dir: str, base_slug: str) -> str:
+    """Return a case-insensitively unique folder id under config_dir / registry."""
+    base = slug_manifold_folder_id(base_slug)
+    used_lower = {
+        str(e.get("folder", "")).strip().lower()
+        for e in load_manifold_registry_entries(config_dir)
+        if e.get("folder")
+    }
+    if os.path.isdir(config_dir):
+        try:
+            for name in os.listdir(config_dir):
+                used_lower.add(name.lower())
+        except OSError:
+            pass
+    if base.lower() not in used_lower:
+        return base
+    n = 2
+    while f"{base}_{n}".lower() in used_lower:
+        n += 1
+    return f"{base}_{n}"
 
 
 def validate_manifold_folder_id(folder_id: str) -> Tuple[bool, str]:
     if not folder_id or not re.match(r"^[A-Za-z0-9][A-Za-z0-9_-]*$", folder_id):
         return False, "Use letters, numbers, underscore, or hyphen (must start with a letter or number)."
-    if folder_id in (".", ".."):
-        return False, "Invalid folder name."
+    if folder_id in (".", "..") or folder_id.lower() == "template":
+        return False, "Reserved or invalid folder name."
     return True, ""
 
 
@@ -189,9 +218,14 @@ def mark_setup_complete(config_dir: str, complete: bool = True, manifold: Option
     session = load_last_session(config_dir)
     target = str(manifold or session.get("manifold") or "DALIA").strip()
     folder = manifold_folder_for_label(target, config_dir) or slug_manifold_folder_id(target)
+    has_list = isinstance(session.get("completed_manifolds"), list)
     completed = list(session.get("completed_manifolds") or [])
-    if session.get("setup_complete") and "DALIA" not in completed:
-        completed.append("DALIA")
+    if not has_list and session.get("setup_complete"):
+        prev_m = str(session.get("manifold") or "DALIA").strip()
+        prev_f = manifold_folder_for_label(prev_m, config_dir) or slug_manifold_folder_id(prev_m)
+        for key in (prev_m, prev_f):
+            if key and key not in completed:
+                completed.append(key)
     if complete:
         for key in (target, folder):
             if key and key not in completed:
@@ -200,7 +234,7 @@ def mark_setup_complete(config_dir: str, complete: bool = True, manifold: Option
         completed = [x for x in completed if x not in {target, folder}]
     save_last_session(
         config_dir,
-        setup_complete=bool(complete),
+        setup_complete=bool(complete) or bool(completed),
         completed_manifolds=completed,
     )
 
@@ -373,39 +407,6 @@ def save_rules(filepath: str, rules: List[Dict[str, Any]], backup: bool = True) 
     from connectivity_rules_io import save_rules_atomic
 
     return save_rules_atomic(filepath, rules, backup=backup)
-
-
-def burr_baseline_path(config_dir: str, manifold_folder: str) -> str:
-    """Path to per-manifold golden burr baseline JSON (`config/<MANIFOLD>/burr_baseline.json`)."""
-    return os.path.normpath(
-        os.path.join(os.path.abspath(config_dir), manifold_folder, BURR_BASELINE_FILE)
-    )
-
-
-def load_burr_baseline(config_dir: str, manifold_folder: str) -> Optional[Dict[str, Any]]:
-    """Load golden burr baseline JSON if present; returns None cleanly when absent."""
-    path = burr_baseline_path(config_dir, manifold_folder)
-    if not os.path.isfile(path):
-        return None
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else None
-    except (OSError, json.JSONDecodeError) as e:
-        print(f"[ConfigLoader] Error loading burr baseline {path}: {e}")
-        return None
-
-
-def save_burr_baseline(config_dir: str, manifold_folder: str, data: Dict[str, Any]) -> str:
-    """Atomic write of per-manifold `burr_baseline.json`."""
-    path = burr_baseline_path(config_dir, manifold_folder)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp_path = path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
-        f.write("\n")
-    os.replace(tmp_path, path)
-    return path
 
 
 def get_rules_by_face(rules: List[Dict], face: str) -> List[Dict]:
