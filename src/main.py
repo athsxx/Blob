@@ -46,6 +46,7 @@ from capture_profile import attach_hubs, interleave_by_hub, load_capture_profile
 from camera_indexer import resolve_camera_indices, check_port_map_exists, load_port_map
 from dashboard import create_dashboard, HAS_PYQT6
 from logic_engine import LogicEngine
+from step_advance import StepAdvanceController
 from logger import get_logger
 from voice_assistant import VoiceAssistant
 
@@ -616,7 +617,9 @@ def main():
                     dashboard.btn_override.setEnabled(False)
                     dashboard.state_lbl.setText("Complete")
                 if hasattr(dashboard.instruction_panel, "set_sequence_complete"):
-                    passed_n, failed_n = dashboard.instruction_panel.set_sequence_complete()
+                    passed_n, failed_n = dashboard.instruction_panel.set_sequence_complete(
+                        len(engine._guided_sequence or [])
+                    )
                 else:
                     passed_n = getattr(dashboard.instruction_panel, "_pass_total", 0)
                     failed_n = getattr(dashboard.instruction_panel, "_fail_total", 0)
@@ -625,16 +628,37 @@ def main():
                         "color: #2E6F4E; font-size: 24px; font-weight: bold;"
                     )
                     dashboard.instruction_panel.countdown_lbl.setText("")
-                voice.announce_completion(passed_n, failed_n)
+                untested_n = dashboard.untested_count() if hasattr(dashboard, "untested_count") else 0
+                voice.announce_completion(passed_n, failed_n + untested_n)
                 if hasattr(dashboard, "show_inspection_summary"):
                     QTimer.singleShot(
                         300,
                         lambda p=passed_n, f=failed_n: dashboard.show_inspection_summary(p, f),
                     )
 
+            def _do_advance():
+                next_step = engine.advance_guided_step()
+                if next_step is not None:
+                    dashboard.update_guided_step(engine._guided_step_index)
+                    _arm_step_clock()
+                else:
+                    _finish_all_steps()
+
+            advance_ctl = StepAdvanceController(
+                STEP_ADVANCE_DELAY_MS,
+                _do_advance,
+                lambda: engine._running,
+                lambda: engine._paused,
+            )
+            _schedule_advance = advance_ctl.schedule
+            _cancel_advance = advance_ctl.cancel
+
             def _arm_step_clock():
                 """Automatic holes get the 60s clock. Manual holes wait for Pass or Fail."""
                 if not engine._running or engine._paused:
+                    return
+                if not engine.guided_mode:
+                    step_timer.stop()
                     return
                 step_timed_out[0] = False
                 current_step = engine.get_current_guided_step()
@@ -675,7 +699,9 @@ def main():
 
                     # Use override mechanism to record a formal FAIL result
                     if rule_id:
-                        eval_result = engine.add_override(rule_id, "FAIL")
+                        eval_result = engine.add_override(
+                            rule_id, "FAIL", decision_source="timeout", reason="60 s step timeout"
+                        )
                         if eval_result:
                             logger.log_inspection(eval_result.to_dict())
                             dashboard.update_result(eval_result.to_dict())
@@ -692,18 +718,8 @@ def main():
                         has_next_step=has_next,
                         timed_out=True,
                     )
-                    # Advance after short delay
-                    def _advance_after_timeout():
-                        if not engine._running or engine._paused:
-                            return
-                        next_step = engine.advance_guided_step()
-                        if next_step is not None:
-                            new_idx = engine._guided_step_index
-                            dashboard.update_guided_step(new_idx)
-                            _arm_step_clock()
-                        else:
-                            _finish_all_steps()
-                    QTimer.singleShot(STEP_ADVANCE_DELAY_MS, _advance_after_timeout)
+                    # Advance after short delay (cancellable, pause-safe)
+                    _schedule_advance()
 
             step_timer = QTimer()
             step_timer.timeout.connect(_tick_step_timer)
@@ -711,6 +727,7 @@ def main():
 
             # Control handlers with timer integration
             def _on_start():
+                _cancel_advance()
                 if engine.guided_mode and engine._guided_sequence:
                     engine.set_guided_step(0)
                 engine.start()
@@ -719,12 +736,14 @@ def main():
                 _arm_step_clock()
 
             def _on_stop():
+                _cancel_advance()
                 engine.stop()
                 step_timer.stop()
                 voice.clear_pending()
                 logger.log_system("INFO", "Inspection STOPPED by operator")
 
             def _on_pause():
+                advance_ctl.on_pause()
                 engine.pause()
                 step_timer.stop()
                 voice.clear_pending()
@@ -732,7 +751,11 @@ def main():
 
             def _on_resume():
                 engine.resume()
-                if _step_is_manual():
+                if advance_ctl.on_resume(step_decided=bool(engine.guided_mode and step_timed_out[0])):
+                    # Step was already decided before/during Pause: finish advancing cleanly.
+                    logger.log_system("INFO", "Inspection RESUMED by operator (advancing decided step)")
+                    return
+                if not engine.guided_mode or _step_is_manual():
                     step_timer.stop()
                 else:
                     step_timer.start()
@@ -747,8 +770,17 @@ def main():
             dashboard.sig_resume.connect(_on_resume)
 
             # Manual override handler
-            def handle_override(rule_id: str, result: str):
-                eval_result = engine.add_override(rule_id, result)
+            def handle_override(rule_id: str, result: str, reason: str = ""):
+                if engine._running and engine._paused:
+                    logger.log_system("WARN", f"Override {rule_id} ignored while paused")
+                    return
+                if (engine.guided_mode and engine._running
+                        and rule_id == engine._active_rule_id and step_timed_out[0]):
+                    logger.log_system("WARN", f"Override {rule_id} ignored: step already decided")
+                    return
+                eval_result = engine.add_override(
+                    rule_id, result, decision_source="manual_override", reason=reason
+                )
                 if eval_result:
                     logger.log_inspection(eval_result.to_dict())
                     dashboard.update_result(eval_result.to_dict())
@@ -768,28 +800,21 @@ def main():
                             has_next_step=has_next,
                             timed_out=False,
                         )
-                        def _advance_override():
-                            if not engine._running or engine._paused:
-                                return
-                            next_step = engine.advance_guided_step()
-                            if next_step is not None:
-                                dashboard.update_guided_step(engine._guided_step_index)
-                                _arm_step_clock()
-                            else:
-                                _finish_all_steps()
-                        QTimer.singleShot(STEP_ADVANCE_DELAY_MS, _advance_override)
+                        _schedule_advance()
 
             dashboard.sig_override.connect(handle_override)
 
             def handle_manual(rule_id: str, result: str):
-                if not engine._running:
+                if not engine._running or engine._paused:
                     return
                 if rule_id != engine._active_rule_id or not _step_is_manual():
                     return
                 if step_timed_out[0]:
                     return
                 step_timed_out[0] = True
-                eval_result = engine.add_override(rule_id, result)
+                eval_result = engine.add_override(
+                    rule_id, result, decision_source="manual_visual", reason="operator visual check"
+                )
                 if eval_result:
                     logger.log_inspection(eval_result.to_dict())
                     dashboard.update_result(eval_result.to_dict())
@@ -807,17 +832,7 @@ def main():
                     timed_out=False,
                 )
 
-                def _advance_manual():
-                    if not engine._running or engine._paused:
-                        return
-                    next_step = engine.advance_guided_step()
-                    if next_step is not None:
-                        dashboard.update_guided_step(engine._guided_step_index)
-                        _arm_step_clock()
-                    else:
-                        _finish_all_steps()
-
-                QTimer.singleShot(STEP_ADVANCE_DELAY_MS, _advance_manual)
+                _schedule_advance()
 
             if hasattr(dashboard, "sig_manual_result"):
                 dashboard.sig_manual_result.connect(handle_manual)
@@ -825,6 +840,7 @@ def main():
             def _on_prev_step():
                 if not engine.guided_mode or not engine._guided_sequence:
                     return
+                _cancel_advance()
                 new_idx = max(0, engine._guided_step_index - 1)
                 step_timed_out[0] = False
                 engine.set_guided_step(new_idx)
@@ -835,6 +851,9 @@ def main():
             def _on_next_step():
                 if not engine.guided_mode or not engine._guided_sequence:
                     return
+                if engine._running:
+                    return  # Next is disabled during active runs: every step must be tested or overridden
+                _cancel_advance()
                 seq_len = len(engine._guided_sequence)
                 new_idx = min(seq_len - 1, engine._guided_step_index + 1)
                 step_timed_out[0] = False
@@ -913,8 +932,11 @@ def main():
                     ack_drained = 0
                     while ack_drained < 16:
                         try:
-                            snapshot_queue.get_nowait()
+                            ack = snapshot_queue.get_nowait()
                             ack_drained += 1
+                            if isinstance(ack, dict) and ack.get("action") == "lock_reference":
+                                if hasattr(dashboard, "on_lock_reference_ack"):
+                                    dashboard.on_lock_reference_ack(ack)
                         except queue.Empty:
                             break
                         except Exception:
@@ -981,20 +1003,8 @@ def main():
                                         timed_out=False,
                                     )
 
-                                    # Advance to next step after a short delay
-                                    def _advance_step(idx=step_idx):
-                                        if not engine._running or engine._paused:
-                                            return
-                                        next_step = engine.advance_guided_step()
-                                        if next_step is not None:
-                                            new_idx = engine._guided_step_index
-                                            dashboard.update_guided_step(new_idx)
-                                            _arm_step_clock()
-                                        else:
-                                            _finish_all_steps()
-
-                                    from PyQt6.QtCore import QTimer as _QTimer
-                                    _QTimer.singleShot(STEP_ADVANCE_DELAY_MS, _advance_step)
+                                    # Advance to next step after a short delay (cancellable, pause-safe)
+                                    _schedule_advance()
 
 
                 except queue.Empty:

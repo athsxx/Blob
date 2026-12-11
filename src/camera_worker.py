@@ -1209,11 +1209,49 @@ class CameraWorker:
         last_heartbeat = time.time()
         last_quality = "ok"
         last_stats: Dict[str, float] = {}
+        expired_holds = 0
+        last_disconnect_emit = 0.0
         t0 = time.time()
+
+        def _drain_commands() -> None:
+            if self.command_queue:
+                while True:
+                    try:
+                        cmd = self.command_queue.get_nowait()
+                    except Exception:
+                        break
+                    self._handle_command(cmd)
+
+        def _emit_disconnected_health() -> None:
+            nonlocal last_disconnect_emit
+            now_d = time.time()
+            if self.result_queue is None or (now_d - last_disconnect_emit) < 1.0:
+                return
+            last_disconnect_emit = now_d
+            try:
+                self.result_queue.put_nowait({
+                    "camera_id": f"CAM_{self.face}",
+                    "face": self.face,
+                    "usb_index": self.usb_index,
+                    "timestamp": datetime.now().isoformat(),
+                    "timestamp_epoch": now_d,
+                    "is_held_frame": False,
+                    "detections": [],
+                    "tracking": self._last_tracking_state.to_dict(),
+                    "health": {
+                        "connected": False,
+                        "fps": 0.0,
+                        "frame_count": self.frame_count,
+                    },
+                })
+            except Exception:
+                pass
         
         while not self.control_event.is_set():
+            _drain_commands()
             # Check connection
             if not self.is_connected:
+                _emit_disconnected_health()
                 if self._gave_up:
                     if time.time() - self._gave_up_at > 45.0:
                         self.trace.emit("Cooldown over — retrying camera open")
@@ -1248,6 +1286,7 @@ class CameraWorker:
                     if self.cap:
                         self.cap.release()
                         self.cap = None
+                    _emit_disconnected_health()
                 else:
                     time.sleep(0.01)
                 continue
@@ -1317,24 +1356,35 @@ class CameraWorker:
                         is_held_frame = True
                         self.trace.bump("hold_frames")
                     else:
+                        expired_holds += 1
                         self.trace.emit(
-                            f"HOLD expired — forcing live frame reason={last_quality} {_fmt_stats(last_stats)}"
+                            f"HOLD expired ({expired_holds}) reason={last_quality} {_fmt_stats(last_stats)}"
                         )
                         hold_since = None
                         holding = False
                         corrupt_streak = 0
-                        self._last_good = frame.copy()
                         self.trace.bump("hold_refresh")
+                        if expired_holds >= 3:
+                            self.trace.emit("Persistent dead/corrupt stream — forcing reconnect")
+                            self.is_connected = False
+                            expired_holds = 0
+                            if self.cap:
+                                self.cap.release()
+                                self.cap = None
+                            _emit_disconnected_health()
+                            continue
+                        is_held_frame = True
                 elif self._last_good is None:
                     if corrupt_streak < 5:
                         self.trace.bump("drop_no_last_good")
                         continue
-                    self._last_good = frame.copy()
                     corrupt_streak = 0
+                    continue
             else:
                 if holding:
                     self.trace.emit(f"HOLD end — live OK {_fmt_stats(last_stats)}")
                 corrupt_streak = 0
+                expired_holds = 0
                 hold_since = None
                 holding = False
                 self._last_good = frame.copy()
@@ -1366,13 +1416,7 @@ class CameraWorker:
                 )
                 last_heartbeat = now
             
-            if self.command_queue:
-                while True:
-                    try:
-                        cmd = self.command_queue.get_nowait()
-                    except Exception:
-                        break
-                    self._handle_command(cmd)
+            _drain_commands()
 
             t_proc = time.time()
             result = self.process_frame(frame, is_held_frame=is_held_frame)
@@ -1536,6 +1580,18 @@ class CameraWorker:
                     "error": "no_last_good_frame",
                 })
                 self.trace.emit("command lock_reference: no last-good frame")
+                return
+            laser_now = any(
+                bool(d.get("laser") or d.get("raw_detection")) for d in (self.last_detections or [])
+            ) or any(bool(hist and hist[-1]) for hist in self.detection_history.values())
+            if laser_now:
+                self._send_worker_event({
+                    "action": "lock_reference",
+                    "face": self.face,
+                    "ok": False,
+                    "error": "laser_active",
+                })
+                self.trace.emit("command lock_reference blocked: laser_active")
                 return
             fh, fw = frame.shape[:2]
             if not self._masks_built or self._frame_size != (fh, fw):

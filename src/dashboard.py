@@ -726,10 +726,10 @@ if HAS_PYQT6:
     class OverrideDialog(QDialog):
         """Manual inspection override dialog."""
 
-        def __init__(self, rule_ids: list, parent=None):
+        def __init__(self, rule_ids: list, parent=None, active_rule_id: Optional[str] = None):
             super().__init__(parent)
             self.setWindowTitle("Manual override")
-            self.setMinimumSize(400, 210)
+            self.setMinimumSize(400, 250)
             self.setStyleSheet(build_stylesheet(get_theme()))
             c = theme_tokens()
 
@@ -745,6 +745,8 @@ if HAS_PYQT6:
             rule_row.addWidget(QLabel("Rule"))
             self.rule_combo = QComboBox()
             self.rule_combo.addItems(rule_ids)
+            if active_rule_id and active_rule_id in rule_ids:
+                self.rule_combo.setCurrentIndex(rule_ids.index(active_rule_id))
             self.rule_combo.setMinimumWidth(240)
             rule_row.addWidget(self.rule_combo, stretch=1)
             layout.addLayout(rule_row)
@@ -764,6 +766,14 @@ if HAS_PYQT6:
             radio_row.addStretch()
             layout.addLayout(radio_row)
 
+            reason_row = QHBoxLayout()
+            reason_row.addWidget(QLabel("Reason *"))
+            self.edit_reason = QLineEdit()
+            self.edit_reason.setPlaceholderText("Required — why is this step overridden?")
+            self.edit_reason.textChanged.connect(self._clear_reason_error)
+            reason_row.addWidget(self.edit_reason, stretch=1)
+            layout.addLayout(reason_row)
+
             btn_box = QDialogButtonBox(
                 QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
             )
@@ -771,9 +781,25 @@ if HAS_PYQT6:
             if ok_btn:
                 ok_btn.setText("Apply override")
                 ok_btn.setObjectName("pagePrimary")
-            btn_box.accepted.connect(self.accept)
+            btn_box.accepted.connect(self._on_accept)
             btn_box.rejected.connect(self.reject)
             layout.addWidget(btn_box)
+
+        def _clear_reason_error(self, _txt: str = "") -> None:
+            if self.edit_reason.property("missing") == "true":
+                self.edit_reason.setProperty("missing", "false")
+                _repolish(self.edit_reason)
+
+        def _on_accept(self) -> None:
+            if not self.edit_reason.text().strip():
+                self.edit_reason.setProperty("missing", "true")
+                _repolish(self.edit_reason)
+                self.edit_reason.setFocus()
+                return
+            self.accept()
+
+        def get_reason(self) -> str:
+            return self.edit_reason.text().strip()
 
         def get_selection(self) -> Tuple[str, str]:
             return self.rule_combo.currentText(), ("PASS" if self.radio_pass.isChecked() else "FAIL")
@@ -794,6 +820,7 @@ if HAS_PYQT6:
             duration_s: float,
             records: List[Dict[str, Any]],
             parent=None,
+            untested_count: int = 0,
         ):
             super().__init__(parent)
             self.chosen_action = self.ACTION_CLOSE
@@ -816,7 +843,7 @@ if HAS_PYQT6:
             bl.setSpacing(12)
 
             # Verdict Banner (calm neutral + 3px semantic left hairline)
-            all_pass = failed_count == 0
+            all_pass = failed_count == 0 and untested_count == 0
             banner = QFrame()
             b_sig = c["signal_pass"] if all_pass else c["signal_fail"]
             banner.setStyleSheet(
@@ -828,6 +855,8 @@ if HAS_PYQT6:
             verdict_txt = (
                 f"All {passed_count} steps passed"
                 if all_pass
+                else f"Inspection complete — {failed_count} failed, {untested_count} not tested ({passed_count} passed)"
+                if untested_count
                 else f"Inspection complete — {failed_count} failed ({passed_count} passed)"
             )
             v_lbl = QLabel(verdict_txt)
@@ -849,7 +878,7 @@ if HAS_PYQT6:
                 ("Prod order no.", self._metadata.get("prod_order_number") or "—"),
                 ("Operation no.", self._metadata.get("operation_number") or "—"),
                 ("Salary code", self._metadata.get("salary_code") or "—"),
-                ("Totals", f"{passed_count} PASS  /  {failed_count} FAIL"),
+                ("Totals", f"{passed_count} PASS  /  {failed_count} FAIL" + (f"  /  {untested_count} NOT TESTED" if untested_count else "")),
             ]
             for idx, (k, v) in enumerate(items):
                 r, col = divmod(idx, 2)
@@ -1214,8 +1243,6 @@ if HAS_PYQT6:
             self.monitor_bar.hide()
             self.timeout_bar.hide()
             self.countdown_lbl.setText("")
-            self._pass_total += 1
-            self.pass_count.setText(str(self._pass_total))
 
         def set_fail(self) -> None:
             c = theme_tokens()
@@ -1228,23 +1255,36 @@ if HAS_PYQT6:
             self._fail_total += 1
             self.fail_count.setText(str(self._fail_total))
 
+        def set_counts(self, passed: int, failed: int) -> None:
+            """Counters derive from the per-step verdict map so re-tests never double count."""
+            self._pass_total = int(passed)
+            self._fail_total = int(failed)
+            self.pass_count.setText(str(self._pass_total))
+            self.fail_count.setText(str(self._fail_total))
+
         def reset_counters(self) -> None:
             self._pass_total = 0
             self._fail_total = 0
             self.pass_count.setText("0")
             self.fail_count.setText("0")
 
-        def set_sequence_complete(self) -> Tuple[int, int]:
+        def set_sequence_complete(self, total_steps: int = 0) -> Tuple[int, int]:
             c = theme_tokens()
             self._hide_manual_buttons()
             self.monitor_bar.hide()
             self.timeout_bar.hide()
             self.countdown_lbl.setText("")
-            if self._fail_total == 0:
+            untested = max(0, int(total_steps) - self._pass_total - self._fail_total) if total_steps else 0
+            if self._fail_total == 0 and untested == 0:
                 self.status_lbl.setText("All steps passed")
                 self.status_lbl.setStyleSheet(f"color: {c['pass']}; font-size: 18px; font-weight: 700;")
             else:
-                self.status_lbl.setText(f"Complete — {self._fail_total} failed")
+                parts = []
+                if self._fail_total:
+                    parts.append(f"{self._fail_total} failed")
+                if untested:
+                    parts.append(f"{untested} not tested")
+                self.status_lbl.setText("Complete — " + ", ".join(parts))
                 self.status_lbl.setStyleSheet(f"color: {c['fail']}; font-size: 18px; font-weight: 700;")
             return self._pass_total, self._fail_total
 
@@ -2511,7 +2551,7 @@ if HAS_PYQT6:
         sig_stop = pyqtSignal()
         sig_pause = pyqtSignal()
         sig_resume = pyqtSignal()
-        sig_override = pyqtSignal(str, str)
+        sig_override = pyqtSignal(str, str, str)
         sig_manual_result = pyqtSignal(str, str)
         sig_mode_selected = pyqtSignal(str)
         sig_manifold_selected = pyqtSignal(str)
@@ -2571,6 +2611,8 @@ if HAS_PYQT6:
             self._inspection_started_ts: float = 0.0
             self._session_records: List[Dict[str, Any]] = []
             self._manual_latched = False
+            self._paused = False
+            self._step_verdicts: Dict[int, bool] = {}
             self._manual_dialog: Optional[ManualCheckDialog] = None
 
             self.selected_manifold = None
@@ -4067,6 +4109,11 @@ if HAS_PYQT6:
                 step = self._guided_sequence[step_index]
                 self.instruction_panel.show_step(step, total)
                 self.progress_bar.setValue(step_index)
+                # Prev only after step 1; Next is disabled while running (every step must be tested/overridden).
+                self.instruction_panel.btn_prev_step.setEnabled(step_index > 0)
+                self.instruction_panel.btn_next_step.setEnabled(
+                    (not self._inspection_running) and step_index < total - 1
+                )
 
                 input_face = step.get("input_face")
                 input_hole = step.get("input_hole", "")
@@ -4134,7 +4181,7 @@ if HAS_PYQT6:
                 self._manual_dialog.hide()
 
         def _on_manual_choice(self, result: str) -> None:
-            if self._manual_latched or not self._inspection_running or not self._guided_sequence:
+            if self._paused or self._manual_latched or not self._inspection_running or not self._guided_sequence:
                 return
             step = self._guided_sequence[self._current_step_index]
             if str(step.get("execution") or "auto") != "manual":
@@ -4149,12 +4196,20 @@ if HAS_PYQT6:
         def update_step_result(self, step_index: int, passed: bool) -> None:
             if step_index < 0 or not self._guided_sequence or step_index >= len(self._guided_sequence):
                 return
+            self._step_verdicts[step_index] = bool(passed)
             self.step_list.mark_result(step_index, passed)
             if passed:
                 self.instruction_panel.set_pass()
             else:
                 self.instruction_panel.set_fail()
-            self.progress_bar.setValue(step_index + 1)
+            n_pass = sum(1 for v in self._step_verdicts.values() if v)
+            n_fail = len(self._step_verdicts) - n_pass
+            self.instruction_panel.set_counts(n_pass, n_fail)
+            self.progress_bar.setValue(len(self._step_verdicts))
+
+        def untested_count(self) -> int:
+            total = len(self._guided_sequence or [])
+            return max(0, total - len(self._step_verdicts))
 
         def update_monitoring_progress(self, pct: int) -> None:
             self.instruction_panel.set_monitoring(pct)
@@ -4202,14 +4257,25 @@ if HAS_PYQT6:
         def show_inspection_summary(self, passed_count: int, failed_count: int) -> None:
             """Present completion summary dialog with Inspect Next Unit & Export options."""
             duration = (datetime.now().timestamp() - self._inspection_started_ts) if self._inspection_started_ts else 0.0
+            untested = 0
+            if self._guided_sequence:
+                passed_count = sum(1 for v in self._step_verdicts.values() if v)
+                failed_count = len(self._step_verdicts) - passed_count
+                untested = self.untested_count()
+            latest: Dict[str, Dict[str, Any]] = {}
+            for rec in self._session_records:
+                rid = str(rec.get("rule_id", ""))
+                latest.pop(rid, None)
+                latest[rid] = rec
             dlg = InspectionSummaryDialog(
                 manifold=self.selected_manifold or "DALIA",
                 metadata=self.operator_metadata,
                 passed_count=passed_count,
                 failed_count=failed_count,
                 duration_s=duration,
-                records=self._session_records,
+                records=list(latest.values()),
                 parent=self,
+                untested_count=untested,
             )
             dlg.exec()
             if dlg.chosen_action == InspectionSummaryDialog.ACTION_NEXT_UNIT:
@@ -4225,6 +4291,8 @@ if HAS_PYQT6:
                 QMessageBox.information(self, "Start", "Wait until cameras have finished opening.")
                 return
             self._inspection_running = True
+            self._paused = False
+            self._step_verdicts.clear()
             self._inspection_started_ts = datetime.now().timestamp()
             self._session_records.clear()
             self.instruction_panel.reset_counters()
@@ -4272,8 +4340,32 @@ if HAS_PYQT6:
             self._send_worker_command({"action": "set_tracking", "enabled": self._tracking_enabled})
 
         def _on_lock_reference(self) -> None:
-            self._send_worker_command({"action": "lock_reference", "persist": True})
-            self.status_left.setText("Reference locked on active cameras")
+            box = QMessageBox(self)
+            box.setWindowTitle("Lock tracking reference")
+            box.setText("Re-lock the tracking reference to the current camera view?")
+            box.setInformativeText(
+                "Use this only when the manifold is correctly seated and no hand or laser is in view. "
+                "The new reference applies to this session only; saved ROI references are not changed."
+            )
+            cancel_btn = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+            lock_btn = box.addButton("Lock reference", QMessageBox.ButtonRole.AcceptRole)
+            box.setDefaultButton(cancel_btn)
+            box.exec()
+            if box.clickedButton() != lock_btn:
+                return
+            self._send_worker_command({"action": "lock_reference", "persist": False})
+            self.status_left.setText("Locking tracking reference (this session only)…")
+
+        def on_lock_reference_ack(self, ack: Dict[str, Any]) -> None:
+            face = str(ack.get("face", "?"))
+            if ack.get("ok"):
+                self.status_left.setText("Tracking reference locked (this session only)")
+            elif ack.get("error") == "laser_active":
+                self.status_left.setText(f"Lock Ref refused on Face {face}: laser or hand in view")
+            else:
+                self.status_left.setText(
+                    f"Lock Ref failed on Face {face}: {ack.get('error') or 'unknown error'}"
+                )
 
         def _on_reset_tracking(self) -> None:
             self._send_worker_command({"action": "reset_offset"})
@@ -4323,9 +4415,14 @@ if HAS_PYQT6:
 
         def _on_stop(self) -> None:
             self._inspection_running = False
+            self._paused = False
             self.dismiss_manual_check()
             self._clear_hole_highlights()
             self.sig_stop.emit()
+            if self._guided_sequence:
+                self.instruction_panel.btn_next_step.setEnabled(
+                    self._current_step_index < len(self._guided_sequence) - 1
+                )
             self.btn_start.setEnabled(self._cameras_ready)
             self.btn_stop.setEnabled(False)
             self.btn_pause.setEnabled(False)
@@ -4337,28 +4434,35 @@ if HAS_PYQT6:
             self._update_status_bar()
 
         def _on_pause(self) -> None:
+            self._paused = True
             self.sig_pause.emit()
             self.btn_pause.setEnabled(False)
             self.btn_resume.setEnabled(True)
+            self.btn_override.setEnabled(False)
             self.state_lbl.setText("Paused")
             self.header_status.setText("Paused")
             self.header_status.setStyleSheet(_status_pill_qss("paused"))
 
         def _on_resume(self) -> None:
+            self._paused = False
             self.sig_resume.emit()
             self.btn_pause.setEnabled(True)
             self.btn_resume.setEnabled(False)
+            self.btn_override.setEnabled(True)
             self.state_lbl.setText("Running")
             self.header_status.setText("Running")
             self.header_status.setStyleSheet(_status_pill_qss("running"))
 
         def _on_override(self) -> None:
-            if not self._rule_ids:
+            if not self._rule_ids or self._paused:
                 return
-            dlg = OverrideDialog(self._rule_ids, self)
+            active_rid = None
+            if self._guided_sequence and 0 <= self._current_step_index < len(self._guided_sequence):
+                active_rid = str(self._guided_sequence[self._current_step_index].get("rule_id") or "")
+            dlg = OverrideDialog(self._rule_ids, self, active_rule_id=active_rid)
             if dlg.exec() == QDialog.DialogCode.Accepted:
                 rule_id, result = dlg.get_selection()
-                self.sig_override.emit(rule_id, result)
+                self.sig_override.emit(rule_id, result, dlg.get_reason())
 
         def run_face_assign_wizard(self, required: bool = False) -> bool:
             if FaceAssignWizardDialog is None:

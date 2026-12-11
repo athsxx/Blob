@@ -109,6 +109,7 @@ class RuleEvaluationResult:
     evaluation_time_ms: float
     timestamp: str
     decision_source: str = "camera"
+    override_reason: str = ""
     
     def to_dict(self) -> Dict[str, Any]:
         result = asdict(self)
@@ -206,6 +207,14 @@ class GlobalState:
         # Update camera health
         health = camera_result.get('health', {})
         self.camera_health[camera_id] = health
+        if health.get('connected') is False:
+            prefix = f"{face}_"
+            for k in [rk for rk in self.roi_states if rk.startswith(prefix)]:
+                self.roi_states[k] = False
+                self.detection_times.pop(k, None)
+            return
+        if bool(camera_result.get('is_held_frame', False)):
+            return
         
         # Update ROI states
         for det in camera_result.get('detections', []):
@@ -455,6 +464,8 @@ class LogicEngine:
             return []
         self._last_packet_held = bool(camera_result.get("is_held_frame", False))
         self.global_state.update_from_detection(camera_result)
+        if self._last_packet_held:
+            return []
 
         # Don't evaluate rules if stopped or paused
         if not self._running or self._paused:
@@ -517,20 +528,42 @@ class LogicEngine:
         input_hole = rule.get('input', {}).get('hole_id', '')
         input_key = f"{input_face}_{input_hole}"
 
+        allowed_input_keys: Set[str] = set()
+        canon_in = _engine_hole_key(input_hole)
+        in_candidates = parse_face_to_faces(input_face)
+        if in_candidates:
+            for f in in_candidates:
+                allowed_input_keys.add(f"{f}_{input_hole}")
+                allowed_input_keys.add(f"{f}_{canon_in}")
+        else:
+            allowed_input_keys.add(f"{input_face}_{input_hole}")
+            allowed_input_keys.add(f"{input_face}_{canon_in}")
+
+        def _canon_state_key(state_key: str) -> str:
+            face_part, _, hole_part = str(state_key).partition("_")
+            return f"{face_part}_{_engine_hole_key(hole_part)}"
+
+        allowed_canon = {
+            _canon_state_key(k) for k in (expected_output_keys | allowed_input_keys)
+        }
+        stray_detected = {
+            k for k in all_detected if _canon_state_key(k) not in allowed_canon
+        }
+
         # Check outputs using helper function
         expected_keys, detected_keys, missing_keys = self._check_outputs(
             rule, filtered_detected
         )
         
         logic = rule.get('logic', 'AND')
-        # AND: all mandatory outputs must be present; if all outputs are optional, at least one must be detected.
+        # AND: require non-empty expected_keys, zero missing mandatory outputs, and >=1 detected output.
         if logic == 'AND':
-            outputs_valid = len(missing_keys) == 0 and (len(detected_keys) > 0 or not expected_keys)
+            outputs_valid = bool(expected_keys) and len(missing_keys) == 0 and len(detected_keys) > 0
         else:  # OR
-            outputs_valid = len(detected_keys) > 0
+            outputs_valid = bool(expected_keys) and len(detected_keys) > 0
 
-        # Signal is valid if outputs are detected. Input state is ignored.
-        signal_valid = outputs_valid
+        # Reject verification whenever any unexpected (stray/cross-drilled/flood) hole is lit.
+        signal_valid = outputs_valid and not stray_detected
 
         if tracker.state == RuleState.IDLE:
             if signal_valid:
@@ -981,9 +1014,13 @@ class LogicEngine:
         print("[LogicEngine] Inspection STOPPED")
 
     def pause(self):
-        """Pause rule evaluation. Cameras keep running."""
+        """Pause rule evaluation and reset any in-flight dwell timer so wall-clock pause never counts."""
         if self._running:
             self._paused = True
+            if self._active_rule_id:
+                active_tr = self._rule_trackers.get(self._active_rule_id)
+                if active_tr and active_tr.state == RuleState.MONITORING:
+                    active_tr.reset()
             print("[LogicEngine] Inspection PAUSED")
 
     def resume(self):
@@ -994,16 +1031,15 @@ class LogicEngine:
 
     # ── Manual Overrides ────────────────────────────────────
 
-    def add_override(self, rule_id: str, result: str) -> Optional[RuleEvaluationResult]:
+    def add_override(
+        self,
+        rule_id: str,
+        result: str,
+        decision_source: str = "manual_override",
+        reason: str = "",
+    ) -> Optional[RuleEvaluationResult]:
         """
-        Manually override a rule's result (PASS or FAIL).
-        
-        Args:
-            rule_id: Rule ID to override
-            result: "PASS" or "FAIL"
-            
-        Returns:
-            RuleEvaluationResult representing the override, or None
+        Record a manual override, operator visual decision, or step timeout (PASS or FAIL).
         """
         if not rule_id:
             return None
@@ -1028,15 +1064,18 @@ class LogicEngine:
             for out in rule_dict.get('expected_outputs', []):
                 expected_keys.append(f"{out.get('face', '')}_{out.get('hole_id', '')}")
         
+        src = str(decision_source or "manual_override").strip() or "manual_override"
         eval_result = RuleEvaluationResult(
             rule_id=rule_id,
             result=InspectionResult.PASS if result == "PASS" else InspectionResult.FAIL,
             input_hole=input_hole,
             expected_outputs=expected_keys,
-            detected_outputs=expected_keys if result == "PASS" else [],
+            detected_outputs=expected_keys if (result == "PASS" and src == "camera") else [],
             missing_outputs=[] if result == "PASS" else expected_keys,
             evaluation_time_ms=0.0,
-            timestamp=datetime.now().isoformat()
+            timestamp=datetime.now().isoformat(),
+            decision_source=src,
+            override_reason=str(reason or "").strip(),
         )
         
         # Mark tracker as decided
@@ -1045,7 +1084,7 @@ class LogicEngine:
             tracker.decide(InspectionResult.PASS if result == "PASS" else InspectionResult.FAIL)
         
         self.evaluation_history.append(eval_result)
-        print(f"[LogicEngine] Manual override: {rule_id} → {result}")
+        print(f"[LogicEngine] Decision ({src}): {rule_id} → {result}")
         return eval_result
 
     def clear_override(self, rule_id: str):

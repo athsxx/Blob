@@ -14,7 +14,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
 from PyQt6.QtCore import QEvent, QPoint, QPointF, Qt
 from PyQt6.QtGui import QKeyEvent, QMouseEvent
-from PyQt6.QtWidgets import QApplication
+from unittest.mock import patch
+from PyQt6.QtWidgets import QApplication, QMessageBox
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "src")
@@ -189,10 +190,14 @@ class UiRevampEndToEndTests(unittest.TestCase):
             self.assertIn("voice:False", events)
             self.assertEqual(win.btn_voice.text(), "Voice: Off")
 
-            win.instruction_panel.btn_next_step.click()
+            # Next is disabled while running; Prev is disabled on step 1 and enabled afterwards
+            self.assertFalse(win.instruction_panel.btn_next_step.isEnabled())
+            self.assertFalse(win.instruction_panel.btn_prev_step.isEnabled())
+            win.update_guided_step(1)
+            self.assertTrue(win.instruction_panel.btn_prev_step.isEnabled())
             win.instruction_panel.btn_prev_step.click()
-            self.assertIn("next", events)
             self.assertIn("prev", events)
+            self.assertNotIn("next", events)
 
             # Toggle Focus Active <-> Grid 2x3 camera layouts & verify cut-to-cut fill
             self.assertEqual(win.btn_cam_grid.text(), "Grid 2×3")
@@ -604,9 +609,31 @@ class UiRevampEndToEndTests(unittest.TestCase):
             for face, q in queues.items():
                 self.assertEqual(q.get_nowait(), {"action": "set_tracking", "enabled": True})
 
-            win.btn_lock_ref.click()
+            # Lock Ref asks for confirmation; cancelling sends nothing
+            with patch.object(QMessageBox, "exec", return_value=0), \
+                    patch.object(QMessageBox, "clickedButton", return_value=None):
+                win.btn_lock_ref.click()
             for face, q in queues.items():
-                self.assertEqual(q.get_nowait(), {"action": "lock_reference", "persist": True})
+                self.assertTrue(q.empty())
+
+            # Confirming sends a session-only (non-persistent) reference lock
+            class _FakeBtn:
+                pass
+
+            def _confirm(box_self):
+                return next(
+                    b for b in box_self.buttons()
+                    if b.text() == "Lock reference"
+                )
+
+            with patch.object(QMessageBox, "exec", return_value=0), \
+                    patch.object(QMessageBox, "clickedButton", _confirm):
+                win.btn_lock_ref.click()
+            for face, q in queues.items():
+                self.assertEqual(q.get_nowait(), {"action": "lock_reference", "persist": False})
+
+            win.on_lock_reference_ack({"action": "lock_reference", "face": "A", "ok": False, "error": "laser_active"})
+            self.assertIn("refused", win.status_left.text())
 
             win.btn_reset_track.click()
             for face, q in queues.items():
