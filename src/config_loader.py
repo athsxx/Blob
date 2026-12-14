@@ -13,7 +13,33 @@ Files loaded:
 import json
 import os
 import re
+import sys
 from typing import List, Dict, Optional, Any, Tuple
+
+def get_app_dir() -> str:
+    """
+    Directory containing mutable application data (`config/`, `logs/`).
+    - Frozen PyInstaller `.exe`: directory containing `sys.executable`.
+    - Normal Python execution: repository root (parent of `src/`).
+    """
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def get_bundle_dir() -> str:
+    """
+    Directory containing read-only bundled assets (`assets/godrej-logo.svg`).
+    - Frozen PyInstaller `--onefile` / `--onedir`: `sys._MEIPASS` (falling back to `get_app_dir()`).
+    - Normal Python execution: repository root (parent of `src/`).
+    """
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            return os.path.abspath(str(meipass))
+        return get_app_dir()
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
 
 # Default paths (relative to project root)
 CONFIG_DIR = "config"

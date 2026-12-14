@@ -27,6 +27,8 @@ import numpy as np
 from config_loader import (
     delete_manifold_entry,
     face_roi_basename,
+    get_app_dir,
+    get_bundle_dir,
     load_last_manifold,
     load_last_session,
     manifold_folder_for_label,
@@ -37,6 +39,7 @@ from config_loader import (
     save_last_session,
     setup_is_complete,
 )
+from logger import _excel_safe
 from logic_engine import parse_face_to_faces, rule_has_unavailable_output
 
 MANUAL_AVAILABLE_FACES: Set[str] = {"A", "B", "C", "D", "E", "F"}
@@ -603,43 +606,45 @@ if HAS_PYQT6:
 
         def _style_row_idle(self, idx: int, theme: Optional[str] = None) -> None:
             c = theme_tokens(theme)
-            self._frames[idx].setStyleSheet("background: transparent; border-radius: 3px;")
-            self._labels[idx].setStyleSheet(f"color: {c['ink_secondary']}; font-size: 11.5px;")
+            self._frames[idx].setStyleSheet("QFrame#stepListRow { background: transparent; border: none; border-radius: 3px; }")
+            self._labels[idx].setStyleSheet(f"color: {c['ink_secondary']}; font-size: 11.5px; background: transparent;")
             self._icons[idx].setText("○")
-            self._icons[idx].setStyleSheet(f"color: {c['ink_muted']}; font-size: 11px; min-width: 14px;")
+            self._icons[idx].setStyleSheet(f"color: {c['ink_muted']}; font-size: 11px; min-width: 14px; background: transparent;")
 
         def _style_row_active(self, idx: int, theme: Optional[str] = None) -> None:
             c = theme_tokens(theme)
             self._frames[idx].setStyleSheet(
-                f"background-color: {c['surface_selected']}; "
-                f"border-left: 2px solid {c['accent']}; border-radius: 3px;"
+                f"QFrame#stepListRow {{ background-color: {c['surface_selected']}; "
+                f"border: none; border-left: 2px solid {c['accent']}; border-radius: 3px; }}"
             )
             self._labels[idx].setStyleSheet(
-                f"color: {c['text_primary']}; font-size: 11.5px; font-weight: 600;"
+                f"color: {c['text_primary']}; font-size: 11.5px; font-weight: 600; background: transparent;"
             )
             self._icons[idx].setText("▸")
             self._icons[idx].setStyleSheet(
-                f"color: {c['accent']}; font-size: 12px; font-weight: 700; min-width: 14px;"
+                f"color: {c['accent']}; font-size: 12px; font-weight: 700; min-width: 14px; background: transparent;"
             )
 
         def _style_row_result(self, idx: int, passed: bool, theme: Optional[str] = None) -> None:
             c = theme_tokens(theme)
             if passed:
-                self._frames[idx].setStyleSheet("background: transparent; border-radius: 3px;")
-                self._labels[idx].setStyleSheet(f"color: {c['text_secondary']}; font-size: 11.5px;")
+                self._frames[idx].setStyleSheet("QFrame#stepListRow { background: transparent; border: none; border-radius: 3px; }")
+                self._labels[idx].setStyleSheet(f"color: {c['text_secondary']}; font-size: 11.5px; background: transparent;")
                 self._icons[idx].setText("✓")
-                self._icons[idx].setStyleSheet(f"color: {c['signal_pass']}; font-size: 11.5px; font-weight: 700; min-width: 14px;")
+                self._icons[idx].setStyleSheet(f"color: {c['signal_pass']}; font-size: 11.5px; font-weight: 700; min-width: 14px; background: transparent;")
             else:
                 self._frames[idx].setStyleSheet(
-                    f"background-color: {c['surface_selected']}; border-left: 2px solid {c['signal_fail']}; border-radius: 3px;"
+                    f"QFrame#stepListRow {{ background-color: {c['surface_selected']}; border: none; border-left: 2px solid {c['signal_fail']}; border-radius: 3px; }}"
                 )
-                self._labels[idx].setStyleSheet(f"color: {c['signal_fail']}; font-size: 11.5px;")
+                self._labels[idx].setStyleSheet(f"color: {c['signal_fail']}; font-size: 11.5px; background: transparent;")
                 self._icons[idx].setText("✕")
-                self._icons[idx].setStyleSheet(f"color: {c['signal_fail']}; font-size: 11.5px; font-weight: 700; min-width: 14px;")
+                self._icons[idx].setStyleSheet(f"color: {c['signal_fail']}; font-size: 11.5px; font-weight: 700; min-width: 14px; background: transparent;")
 
         def load_sequence(self, sequence: List[Dict]) -> None:
             for f in self._frames:
                 self._vbox.removeWidget(f)
+                f.hide()
+                f.setParent(None)
                 f.deleteLater()
             self._frames.clear()
             self._labels.clear()
@@ -653,6 +658,7 @@ if HAS_PYQT6:
                 hole = _clean_ui_hole(step["input_hole"])
 
                 row = QFrame()
+                row.setObjectName("stepListRow")
                 rl = QHBoxLayout(row)
                 rl.setContentsMargins(6, 5, 6, 5)
                 rl.setSpacing(6)
@@ -1012,18 +1018,41 @@ if HAS_PYQT6:
             if not path:
                 return
             try:
+                export_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 with open(path, "w", newline="", encoding="utf-8") as handle:
                     writer = csv.writer(handle)
-                    writer.writerow(["Manifold", "ProdOrderNumber", "OperationNumber", "SalaryCode", "RuleID", "Result", "Missing"])
+                    writer.writerow([
+                        "Timestamp",
+                        "Manifold",
+                        "ProdOrderNumber",
+                        "OperationNumber",
+                        "SalaryCode",
+                        "RuleID",
+                        "Result",
+                        "DecisionSource",
+                        "OverrideReason",
+                        "Missing",
+                    ])
                     for rec in self._records:
+                        ts = rec.get("timestamp")
+                        if isinstance(ts, (int, float)) and ts > 0:
+                            ts_str = datetime.fromtimestamp(float(ts)).strftime("%Y-%m-%d %H:%M:%S")
+                        else:
+                            ts_str = str(ts or export_ts)
+                        missing_safe = "|".join(
+                            _excel_safe(str(m)) for m in (rec.get("missing_outputs") or [])
+                        )
                         writer.writerow([
-                            self._manifold,
-                            self._metadata.get("prod_order_number", ""),
-                            self._metadata.get("operation_number", ""),
-                            self._metadata.get("salary_code", ""),
-                            rec.get("rule_id", ""),
-                            rec.get("result", ""),
-                            "|".join(rec.get("missing_outputs") or []),
+                            _excel_safe(ts_str),
+                            _excel_safe(str(self._manifold)),
+                            _excel_safe(str(self._metadata.get("prod_order_number", ""))),
+                            _excel_safe(str(self._metadata.get("operation_number", ""))),
+                            _excel_safe(str(self._metadata.get("salary_code", ""))),
+                            _excel_safe(str(rec.get("rule_id", ""))),
+                            _excel_safe(str(rec.get("result", ""))),
+                            _excel_safe(str(rec.get("decision_source") or "camera")),
+                            _excel_safe(str(rec.get("override_reason") or "")),
+                            missing_safe,
                         ])
                 QMessageBox.information(self, "Export complete", f"Saved inspection summary to:\n{path}")
             except OSError as exc:
@@ -1773,6 +1802,8 @@ if HAS_PYQT6:
             self.btn_delete_manifold.clicked.connect(
                 lambda: self.sig_delete_manifold.emit(self.combo_manifold.currentText())
             )
+            for _mb in (self.btn_add_manifold, self.btn_rename_manifold, self.btn_delete_manifold):
+                _mb.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
             recipe_row.addWidget(fld)
             recipe_row.addWidget(self.combo_manifold, stretch=1)
             recipe_row.addWidget(self.btn_add_manifold)
@@ -1831,7 +1862,7 @@ if HAS_PYQT6:
             btn_back.setObjectName("pageSecondary")
             btn_back.clicked.connect(self.sig_back.emit)
 
-            self.btn_setup = QPushButton("Camera & ROI setup")
+            self.btn_setup = QPushButton("Camera && ROI setup")
             self.btn_setup.setObjectName("pageSecondary")
             self.btn_setup.clicked.connect(lambda: self.sig_open_camera_setup.emit(self.combo_manifold.currentText()))
 
@@ -2104,6 +2135,8 @@ if HAS_PYQT6:
             self.btn_delete_manifold.clicked.connect(
                 lambda: self.sig_delete_manifold.emit(self.combo_manifold.currentText())
             )
+            for _mb in (self.btn_add_manifold, self.btn_rename_manifold, self.btn_delete_manifold):
+                _mb.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
             m_row.addWidget(self.combo_manifold, stretch=1)
             m_row.addWidget(self.btn_add_manifold)
             m_row.addWidget(self.btn_rename_manifold)
@@ -2156,7 +2189,7 @@ if HAS_PYQT6:
             btn_back = QPushButton("Back")
             btn_back.setObjectName("pageSecondary")
             btn_back.clicked.connect(self.sig_back.emit)
-            btn_setup = QPushButton("Camera & ROI setup")
+            btn_setup = QPushButton("Camera && ROI setup")
             btn_setup.setObjectName("pageSecondary")
             btn_setup.clicked.connect(lambda: self.sig_open_camera_setup.emit(self.combo_manifold.currentText()))
             self.btn_go = QPushButton("Start manual check")
@@ -2733,6 +2766,7 @@ if HAS_PYQT6:
         sig_manifold_selected = pyqtSignal(str)
         sig_reload_rules = pyqtSignal()
         sig_return_to_setup = pyqtSignal()
+        sig_next_unit = pyqtSignal()
         sig_voice_toggled = pyqtSignal(bool)
         sig_prev_step = pyqtSignal()
         sig_next_step = pyqtSignal()
@@ -2748,7 +2782,8 @@ if HAS_PYQT6:
         ):
             super().__init__()
             self.config_dir = config_dir or ""
-            self.project_root = project_root or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            self.project_root = project_root or get_app_dir()
+            self.bundle_root = get_bundle_dir()
             self.cameras_file = cameras_file or ""
             self._cameras_list: List[Dict[str, Any]] = list(cameras) if cameras else []
 
@@ -2835,7 +2870,7 @@ if HAS_PYQT6:
             hl.setContentsMargins(16, 0, 16, 0)
             hl.setSpacing(12)
 
-            self.godrej_logo = GodrejLogoWidget(self.project_root, height_px=22)
+            self.godrej_logo = GodrejLogoWidget(self.bundle_root, height_px=22)
             self._logo_fallback = QLabel("Godrej")
             self._logo_fallback.setObjectName("brandMarkFallback")
             if self.godrej_logo.has_svg:
@@ -4593,6 +4628,7 @@ if HAS_PYQT6:
             dlg.exec()
             if dlg.chosen_action == InspectionSummaryDialog.ACTION_NEXT_UNIT:
                 if self._cameras_ready and not self._handshake_active:
+                    self.sig_next_unit.emit()
                     self._on_start()
             elif dlg.chosen_action == InspectionSummaryDialog.ACTION_START_SCREEN:
                 self._on_return_to_start()

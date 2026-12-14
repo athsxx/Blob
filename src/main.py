@@ -35,11 +35,13 @@ if sys.platform == "darwin":
 import cv2
 
 from config_loader import (
+    connectivity_rules_path_ok,
+    face_roi_basename,
+    get_app_dir,
     load_cameras,
     manifold_data_subdirectory,
     manifold_folder_for_label,
     validate_enabled_cameras,
-    connectivity_rules_path_ok,
 )
 from camera_worker import camera_worker_process
 from capture_profile import attach_hubs, interleave_by_hub, load_capture_profile
@@ -51,17 +53,36 @@ from logger import get_logger
 from voice_assistant import VoiceAssistant
 
 
-def _stop_camera_workers(processes, control_event, timeout: float = 3.0) -> None:
-    """Release USB: signal workers, join, terminate leftovers."""
+def _drain_ipc_queues(*queues) -> None:
+    """Drain queued items from multiprocessing queues so child feeder threads never block p.join()."""
+    for q in queues:
+        if q is None:
+            continue
+        while True:
+            try:
+                q.get_nowait()
+            except Exception:
+                break
+
+
+def _stop_camera_workers(
+    processes,
+    control_event,
+    timeout: float = 3.0,
+    ipc_queues=(),
+) -> None:
+    """Release USB: signal workers, drain IPC queues, join, and terminate/join any leftovers."""
     try:
         control_event.set()
     except Exception:
         pass
+    _drain_ipc_queues(*ipc_queues)
     for p in processes:
         try:
             p.join(timeout=timeout)
         except Exception:
             pass
+        _drain_ipc_queues(*ipc_queues)
         if getattr(p, "is_alive", lambda: False)():
             try:
                 p.terminate()
@@ -70,13 +91,23 @@ def _stop_camera_workers(processes, control_event, timeout: float = 3.0) -> None
                 pass
 
 
+def _build_relaunch_argv() -> list:
+    """
+    Build relaunch argv safely for both normal Python (`python src/main.py ...`)
+    and frozen PyInstaller `.exe` (`ManifoldInspection.exe ...` without duplicating `argv[0]`).
+    """
+    if getattr(sys, "frozen", False):
+        return [sys.executable, *sys.argv[1:]]
+    return [sys.executable, *sys.argv]
+
+
 def _relaunch_start_screen() -> None:
     """Fresh process on the start screen after cameras are fully released."""
-    argv = [sys.executable, *sys.argv]
+    argv = _build_relaunch_argv()
     print("[Main] Cameras closed. Returning to the start screen...")
     if sys.platform == "win32":
         import subprocess
-        subprocess.Popen(argv, cwd=os.getcwd(), close_fds=False)
+        subprocess.Popen(argv, cwd=get_app_dir(), close_fds=True)
         os._exit(0)
     os.execv(sys.executable, argv)
 
@@ -93,8 +124,8 @@ def main():
             'Use ONLY for development/testing. In production always run the assignment wizard first.'
         )
     )
-    # Resolve config dir relative to project root (parent of src/)
-    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    # Resolve mutable app root (next to .exe when frozen, or repo root in Python)
+    project_root = get_app_dir()
     default_config_dir = os.path.join(project_root, 'config')
     parser.add_argument('--config-dir', default=default_config_dir, help='Config directory path')
     args = parser.parse_args()
@@ -135,12 +166,12 @@ def main():
 
     # Defer Logic Engine initialization until manifold is selected
 
-    # ── Multiprocessing setup ──
+    # ── Multiprocessing setup (bounded queues prevent unbounded RAM bloat on UI pause/modal) ──
     ctx = mp.get_context('spawn')
-    result_queue = ctx.Queue()
+    result_queue = ctx.Queue(maxsize=36)
     display_queue = ctx.Queue(maxsize=24) if not args.no_display else None
     control_event = ctx.Event()
-    ready_queue = ctx.Queue()
+    ready_queue = ctx.Queue(maxsize=16)
 
     processes = []
     worker_faces = []
@@ -297,8 +328,9 @@ def main():
     print("\nCamera → Face Mapping:")
     for cam in cameras:
         status = "✓" if cam.get('enabled', True) else "✗"
+        roi_basename = face_roi_basename(cam['face']) if cam.get('face') else os.path.basename(cam['config'])
         if selected_manifold:
-            cam['config'] = os.path.join(os.path.abspath(args.config_dir), roi_subdir, os.path.basename(cam['config']))
+            cam['config'] = os.path.join(os.path.abspath(args.config_dir), roi_subdir, roi_basename)
         print(f"  [{status}] USB {cam['usb_index']} → Face {cam['face']} → {cam['config']}")
         cfg_rel = cam["config"]
         abs_roi = (
@@ -387,7 +419,7 @@ def main():
 
     # Communication queues for sending commands to workers
     comm_queues = {}  # Face -> Queue
-    snapshot_queue = ctx.Queue()
+    snapshot_queue = ctx.Queue(maxsize=24)
     if dashboard and hasattr(dashboard, "bind_worker_ipc"):
         dashboard.bind_worker_ipc(comm_queues, snapshot_queue)
 
@@ -429,26 +461,19 @@ def main():
             config_path = os.path.join(os.path.dirname(cameras_file), '..', config_path)
             config_path = os.path.abspath(config_path)
 
+        capture_fps = float(profile.get("fps") or cam.get("fps", 5) or 5)
+        width = int(profile.get("width") or cam.get("width", 1280) or 1280)
+        height = int(profile.get("height") or cam.get("height", 800) or 800)
+        fourcc = str(profile.get("fourcc") or "MJPG")
         if sys.platform == "win32":
-            capture_fps = float(profile["fps"])
-            width = int(profile["width"])
-            height = int(profile["height"])
-            fourcc = str(profile["fourcc"] or "MJPG")
             presets = [
                 {"width": width, "height": height, "fps": capture_fps, "fourcc": fourcc},
             ]
+            backend = str(profile.get("backend") or "dshow").lower()
         else:
-            capture_fps = float(cam.get("fps", 15) or 15)
             presets = [
-                {
-                    "width": cam.get("width", 640),
-                    "height": cam.get("height", 480),
-                    "fps": capture_fps,
-                },
+                {"width": width, "height": height, "fps": capture_fps},
             ]
-
-        backend = "dshow"
-        if sys.platform != "win32":
             backend = "auto"
 
         capture_settings = {
@@ -466,12 +491,15 @@ def main():
             "display_fps": capture_fps,
             "display_width": 640,
             "display_height": 400,
-            "roi_calib_width": 640,
-            "roi_calib_height": 480,
+            "roi_calib_width": width,
+            "roi_calib_height": height,
             "reject_high_res": False,
             "reject_high_fps": False,
             "log_dir": getattr(logger, "session_dir", os.path.join(project_root, "logs")),
         }
+        for uvc_key in ("auto_exposure", "exposure", "gain", "auto_wb", "wb_temperature"):
+            if profile.get(uvc_key) is not None:
+                capture_settings[uvc_key] = profile[uvc_key]
         if cam.get("device_path"):
             capture_settings["device_path"] = cam["device_path"]
 
@@ -552,16 +580,16 @@ def main():
     if abort_handshake or (dashboard and getattr(dashboard, "shutdown_requested", False)):
         print("[Main] Operator stopped while cameras were opening.")
         logger.log_system("INFO", "Handshake aborted by operator")
-        control_event.set()
         if dashboard:
             try:
                 dashboard.close()
             except Exception:
                 pass
-        for p in processes:
-            p.join(timeout=3)
-            if p.is_alive():
-                p.terminate()
+        _stop_camera_workers(
+            processes,
+            control_event,
+            ipc_queues=(result_queue, display_queue, ready_queue, snapshot_queue),
+        )
         logger.stop()
         return
 
@@ -767,10 +795,17 @@ def main():
                     voice.announce_step_start(current_step, len(engine._guided_sequence or []))
                 logger.log_system("INFO", "Inspection RESUMED by operator")
 
+            def _on_next_unit():
+                if hasattr(logger, "start_new_unit_session"):
+                    new_sid = logger.start_new_unit_session()
+                    print(f"[Main] Started fresh unit session S{new_sid:03d} -> {logger.session_dir}")
+
             dashboard.sig_start.connect(_on_start)
             dashboard.sig_stop.connect(_on_stop)
             dashboard.sig_pause.connect(_on_pause)
             dashboard.sig_resume.connect(_on_resume)
+            if hasattr(dashboard, "sig_next_unit"):
+                dashboard.sig_next_unit.connect(_on_next_unit)
 
             # Manual override handler
             def handle_override(rule_id: str, result: str, reason: str = ""):
@@ -844,6 +879,7 @@ def main():
                 if not engine.guided_mode or not engine._guided_sequence:
                     return
                 _cancel_advance()
+                voice.clear_pending()
                 new_idx = max(0, engine._guided_step_index - 1)
                 step_timed_out[0] = False
                 engine.set_guided_step(new_idx)
@@ -857,6 +893,7 @@ def main():
                 if engine._running:
                     return  # Next is disabled during active runs: every step must be tested or overridden
                 _cancel_advance()
+                voice.clear_pending()
                 seq_len = len(engine._guided_sequence)
                 new_idx = min(seq_len - 1, engine._guided_step_index + 1)
                 step_timed_out[0] = False
@@ -1078,7 +1115,11 @@ def main():
                 timer.stop()
                 if qt_app:
                     qt_app.processEvents()
-                _stop_camera_workers(processes, control_event)
+                _stop_camera_workers(
+                    processes,
+                    control_event,
+                    ipc_queues=(result_queue, display_queue, ready_queue, snapshot_queue),
+                )
                 if dashboard and hasattr(dashboard, "unbind_worker_ipc"):
                     dashboard.unbind_worker_ipc()
                 logger.stop()
@@ -1151,15 +1192,14 @@ def main():
 
     # ── Cleanup ──
     print("[Main] Stopping workers...")
-    control_event.set()
-
     if dashboard:
         dashboard.close()
 
-    for p in processes:
-        p.join(timeout=3)
-        if p.is_alive():
-            p.terminate()
+    _stop_camera_workers(
+        processes,
+        control_event,
+        ipc_queues=(result_queue, display_queue, ready_queue, snapshot_queue),
+    )
 
     logger.stop()
     print("[Main] System shutdown complete.")

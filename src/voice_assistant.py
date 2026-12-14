@@ -131,6 +131,7 @@ class VoiceAssistant:
         self._rate = int(rate)  # SAPI rate (-10 to 10; 1 is slightly brisk & clear)
         self._queue: queue.Queue[Optional[str]] = queue.Queue()
         self._stop_event = threading.Event()
+        self._interrupt_event = threading.Event()
         self._current_proc: Optional[subprocess.Popen] = None
         self._proc_lock = threading.Lock()
         self._worker = threading.Thread(
@@ -155,7 +156,8 @@ class VoiceAssistant:
         return self._enabled
 
     def clear_pending(self) -> None:
-        """Drain queued utterances and terminate any active subprocess speech."""
+        """Drain queued utterances and signal immediate interruption of active speech."""
+        self._interrupt_event.set()
         while True:
             try:
                 self._queue.get_nowait()
@@ -260,6 +262,7 @@ class VoiceAssistant:
             if not self._enabled:
                 continue
 
+            self._interrupt_event.clear()
             self._speak_blocking(utterance, sapi_voice, pyttsx_engine)
 
         if sys.platform == "win32" and sapi_voice is not None:
@@ -275,9 +278,31 @@ class VoiceAssistant:
         try:
             if sys.platform == "win32":
                 if sapi_voice is not None:
-                    sapi_voice.Speak(text)
+                    # SVSFlagsAsync (1) | SVSFPurgeBeforeSpeak (2): non-blocking COM start
+                    # so clear_pending() can purge mid-sentence immediately on step changes.
+                    SVSFlagsAsync = 1
+                    SVSFPurgeBeforeSpeak = 2
+                    sapi_voice.Speak(text, SVSFlagsAsync)
+                    while not self._stop_event.is_set():
+                        if self._interrupt_event.is_set():
+                            try:
+                                sapi_voice.Speak("", SVSFlagsAsync | SVSFPurgeBeforeSpeak)
+                            except Exception:
+                                pass
+                            break
+                        try:
+                            if bool(sapi_voice.WaitUntilDone(60)):
+                                break
+                        except Exception:
+                            break
                     return
                 if pyttsx_engine is not None:
+                    if self._interrupt_event.is_set():
+                        try:
+                            pyttsx_engine.stop()
+                        except Exception:
+                            pass
+                        return
                     pyttsx_engine.say(text)
                     pyttsx_engine.runAndWait()
                     return

@@ -136,16 +136,19 @@ def _get_wmi_camera_instance_ids_ordered() -> List[str]:
 
         # Do NOT Sort-Object InstanceId — alphabetical order does not match
         # DirectShow / OpenCV CAP_DSHOW index order. Preserve PnP enumeration order.
+        # Include both Camera and Image classes (many industrial UVC drivers register under Image).
         ps_cmd = (
-            "Get-PnpDevice -Class Camera -Status OK | "
+            "Get-PnpDevice -Class Camera,Image -Status OK | "
             "Select-Object -ExpandProperty InstanceId | "
             "ConvertTo-Json -Compress"
         )
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         result = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
             capture_output=True,
             text=True,
             timeout=10,
+            creationflags=creationflags,
         )
         if result.returncode == 0 and result.stdout.strip():
             raw = result.stdout.strip()
@@ -181,6 +184,7 @@ def _get_wmi_camera_instance_ids_ordered() -> List[str]:
 def _enumerate_cv_index_to_port_path(
     max_index: int = 9,
     backend: int = cv2.CAP_DSHOW,
+    wmi_ordered: Optional[List[str]] = None,
 ) -> Dict[int, str]:
     """
     Build a mapping of { usb_index -> registry_port_path } for all currently
@@ -195,7 +199,7 @@ def _enumerate_cv_index_to_port_path(
         return {}
 
     # Step 1: Get WMI ordered camera list (same order as DShow indices)
-    wmi_paths = _get_wmi_camera_instance_ids_ordered()
+    wmi_paths = wmi_ordered if wmi_ordered is not None else _get_wmi_camera_instance_ids_ordered()
     if wmi_paths:
         return {i: path for i, path in enumerate(wmi_paths)}
 
@@ -221,6 +225,7 @@ def _verify_index_port_path(
     usb_index: int,
     expected_port_path: str,
     backend: int = cv2.CAP_DSHOW,
+    wmi_ordered: Optional[List[str]] = None,
 ) -> bool:
     """
     Fast check: verify that usb_index currently corresponds to expected_port_path.
@@ -232,7 +237,8 @@ def _verify_index_port_path(
     if sys.platform != "win32":
         return True  # Can't verify; assume correct on non-Windows
 
-    wmi_ordered = _get_wmi_camera_instance_ids_ordered()
+    if wmi_ordered is None:
+        wmi_ordered = _get_wmi_camera_instance_ids_ordered()
     if wmi_ordered:
         if usb_index < len(wmi_ordered):
             actual_path = wmi_ordered[usb_index]
@@ -381,6 +387,9 @@ def resolve_camera_indices(
     stale_faces: List[str] = []
     backend = cv2.CAP_DSHOW
 
+    # Query ordered PnP camera list ONCE per resolve_camera_indices() call
+    cached_wmi_paths = _get_wmi_camera_instance_ids_ordered()
+
     print(f"[CameraIndexer] Verifying {len(cameras)} camera(s) against cached indices...")
 
     for cam in cameras:
@@ -403,7 +412,12 @@ def resolve_camera_indices(
             stale_faces.append(face)
             continue
 
-        if _verify_index_port_path(cached_index, port_path, backend=backend):
+        if _verify_index_port_path(
+            cached_index,
+            port_path,
+            backend=backend,
+            wmi_ordered=cached_wmi_paths,
+        ):
             cam["usb_index"] = cached_index
             print(f"  [OK] Face {face} -> USB index {cached_index}  (port: {port_path})")
         else:
@@ -413,7 +427,11 @@ def resolve_camera_indices(
     # ── Slow-path: re-enumerate for stale faces ──────────────────────────────
     if stale_faces:
         print(f"\n[CameraIndexer] Re-enumerating cameras for stale faces: {stale_faces}")
-        current_map = _enumerate_cv_index_to_port_path(max_index=9, backend=backend)
+        current_map = _enumerate_cv_index_to_port_path(
+            max_index=9,
+            backend=backend,
+            wmi_ordered=cached_wmi_paths,
+        )
 
         if not current_map:
             print(
@@ -495,7 +513,7 @@ def resolve_camera_indices(
     # Missing cameras (e.g. Face F unplugged) must not spawn reconnect workers:
     # their DirectShow open spam destabilizes the shared USB hub and can prevent
     # other faces (often Face D) from opening while siblings are already streaming.
-    present_paths = _get_wmi_camera_instance_ids_ordered()
+    present_paths = cached_wmi_paths
     present_count = len(present_paths) if present_paths else None
     if present_count is not None:
         print(f"[CameraIndexer] Windows reports {present_count} present UVC camera(s).")

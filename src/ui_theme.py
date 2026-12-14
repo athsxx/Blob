@@ -11,6 +11,7 @@ Matches the locked visual specification in layout.md:
 from __future__ import annotations
 
 import os
+import sys
 from typing import Dict, Iterable, Optional, Set
 
 from PyQt6.QtCore import QByteArray, QRectF, QSize, Qt
@@ -956,6 +957,13 @@ def make_svg_icon(name: str, color: Optional[str] = None, size: int = 16) -> QIc
 
 def _find_godrej_svg_path(project_root: Optional[str] = None) -> Optional[str]:
     candidates = []
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidates.append(os.path.join(os.path.abspath(str(meipass)), "assets", "godrej-logo.svg"))
+        candidates.append(
+            os.path.join(os.path.dirname(os.path.abspath(sys.executable)), "assets", "godrej-logo.svg")
+        )
     if project_root:
         candidates.append(os.path.join(project_root, "assets", "godrej-logo.svg"))
     here = os.path.dirname(os.path.abspath(__file__))

@@ -89,9 +89,9 @@ def scan_cameras(
 
                 if sys.platform == "win32":
                     cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-                    cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(width))
-                    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(height))
-                    cap.set(cv2.CAP_PROP_FPS, float(fps))
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(width))
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(height))
+                cap.set(cv2.CAP_PROP_FPS, float(fps))
 
                 ok = False
                 frame = None
