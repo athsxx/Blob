@@ -344,6 +344,7 @@ class LogicEngine:
                 data = json.load(f)
             
             self.rules = data.get('rules', [])
+            self._gallery_neighbor_cache = None
 
             seen_ids = set()
             dupes = []
@@ -391,6 +392,58 @@ class LogicEngine:
         except Exception as e:
             print(f"[LogicEngine] Error loading rules: {e}")
             return False
+
+    def _gallery_neighbors(self) -> Dict[Tuple[str, str], Set[Tuple[str, str]]]:
+        """Direct input/output pairs from the connectivity graph, keyed by (face, canonical hole)."""
+        cached = getattr(self, "_gallery_neighbor_cache", None)
+        if cached is not None:
+            return cached
+        neighbors: Dict[Tuple[str, str], Set[Tuple[str, str]]] = {}
+        for rule in self.rules:
+            nodes: List[Tuple[str, str]] = []
+            for face in parse_face_to_faces(rule.get("input", {}).get("face", "")):
+                nodes.append((face, _engine_hole_key(rule.get("input", {}).get("hole_id", ""))))
+            for output in rule.get("expected_outputs", []):
+                hole = _engine_hole_key(output.get("hole_id", ""))
+                for face in parse_face_to_faces(output.get("face", "")):
+                    nodes.append((face, hole))
+            for left in nodes:
+                bucket = neighbors.setdefault(left, set())
+                for right in nodes:
+                    if left != right:
+                        bucket.add(right)
+        self._gallery_neighbor_cache = neighbors
+        return neighbors
+
+    def _stray_is_expected_coillumination(
+        self,
+        face: str,
+        hole_key: str,
+        allowed_nodes: Set[Tuple[str, str]],
+    ) -> bool:
+        """
+        True for lights the active step is expected to see besides its own holes:
+        the same bore on another camera, a same-face COUNTER bore, or a hole that
+        shares a connectivity rule with this step.
+        """
+        if any(allowed_hole == hole_key for _, allowed_hole in allowed_nodes):
+            return True
+        gallery: Set[Tuple[str, str]] = set()
+        neighbors = self._gallery_neighbors()
+        for node in allowed_nodes:
+            gallery.update(neighbors.get(node, ()))
+        if (face, hole_key) in gallery or any(gallery_hole == hole_key for _, gallery_hole in gallery):
+            return True
+
+        def _concentric(nodes: Set[Tuple[str, str]]) -> bool:
+            for node_face, node_hole in nodes:
+                if node_face != face:
+                    continue
+                if hole_key == f"{node_hole} COUNTER" or node_hole == f"{hole_key} COUNTER":
+                    return True
+            return False
+
+        return _concentric(allowed_nodes) or _concentric(gallery)
     
     def _check_outputs(self, rule: Dict, detected_holes: Set[str]) -> tuple:
         """
@@ -568,6 +621,17 @@ class LogicEngine:
             k for k in all_detected if _canon_state_key(k) not in allowed_canon
         }
         self._last_guided_stray_holes = sorted(stray_detected)
+        allowed_nodes: Set[Tuple[str, str]] = set()
+        for key in allowed_canon:
+            face_part, _, hole_part = key.partition("_")
+            allowed_nodes.add((face_part, _engine_hole_key(hole_part)))
+        blocking_stray = []
+        for key in stray_detected:
+            face_part, _, hole_part = key.partition("_")
+            if not self._stray_is_expected_coillumination(
+                face_part, _engine_hole_key(hole_part), allowed_nodes
+            ):
+                blocking_stray.append(key)
 
         # Check outputs using helper function
         expected_keys, detected_keys, missing_keys = self._check_outputs(
@@ -581,12 +645,10 @@ class LogicEngine:
         else:  # OR
             outputs_valid = bool(expected_keys) and len(detected_keys) > 0
 
-        # Guided mode verifies the active step's expected outputs directly.
-        # Concentric counterbores (e.g. SEC. M-M COUNTER inside SEC. M-M), dual-view
-        # through-bores (e.g. B/D CENTRE HOLE, C/F A24), and shared internal gallery
-        # exits legitimately co-illuminate on hydraulic manifolds and must NOT block
-        # RuleState.MONITORING or hide the verification progress bar.
-        signal_valid = outputs_valid
+        # Expected co-illumination (same bore on another camera, a same-face COUNTER
+        # bore, or a hole that shares a rule with this step) is telemetry only.
+        # Any other lit hole is a cross-drill or flood and must not PASS.
+        signal_valid = outputs_valid and not blocking_stray
 
         if tracker.state == RuleState.IDLE:
             if signal_valid:

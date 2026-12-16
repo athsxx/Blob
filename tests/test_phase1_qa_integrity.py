@@ -74,22 +74,56 @@ def _feed(eng: LogicEngine, packets, repeats=6, dt=0.03):
 
 
 class EngineIntegrityTests(unittest.TestCase):
-    def test_concentric_or_gallery_coillumination_never_blocks_guided_monitoring(self):
+    def test_unrelated_stray_blocks_pass_but_expected_coillumination_does_not(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = _write_rules(tmp)
-            # In guided mode, co-illuminated concentric counterbores, dual-camera through-bores,
-            # or connected gallery exits (e.g. D:X9 alongside expected F:A2) must NOT veto
-            # RuleState.MONITORING or hide the verification bar, while still being recorded
-            # in non-blocking diagnostic telemetry (_last_guided_stray_holes).
+            # An unrelated lit hole (cross-drill / flood) must not PASS, and is still recorded.
             eng = _started_engine(path)
-            eng.update_state(_pkt("F", "A2", True))
-            eng.update_state(_pkt("D", "X9", True))
-            tracker = eng._rule_trackers["FACE_A_A1"]
-            self.assertEqual(tracker.state, RuleState.MONITORING)
-            self.assertIn("D_X9", eng._last_guided_stray_holes)
             res = _feed(eng, [_pkt("F", "A2", True), _pkt("D", "X9", True)])
-            self.assertEqual([r.result for r in res], [InspectionResult.PASS])
-            self.assertEqual(res[0].decision_source, "camera")
+            self.assertEqual(res, [])
+            self.assertNotEqual(eng._rule_trackers["FACE_A_A1"].state, RuleState.DECIDED)
+            self.assertIn("D_X9", eng._last_guided_stray_holes)
+
+            # Same bore on another camera is dual-view co-illumination, not a defect.
+            eng_dual = _started_engine(path)
+            eng_dual.update_state(_pkt("F", "A2", True))
+            eng_dual.update_state(_pkt("D", "A2", True))
+            self.assertEqual(eng_dual._rule_trackers["FACE_A_A1"].state, RuleState.MONITORING)
+            res_dual = _feed(eng_dual, [_pkt("F", "A2", True), _pkt("D", "A2", True)])
+            self.assertEqual([r.result for r in res_dual], [InspectionResult.PASS])
+            self.assertEqual(res_dual[0].decision_source, "camera")
+
+            # A same-face COUNTER bore of the expected exit does not block.
+            eng_counter = _started_engine(path)
+            eng_counter.update_state(_pkt("F", "A2", True))
+            eng_counter.update_state(_pkt("F", "A2 COUNTER", True))
+            self.assertEqual(eng_counter._rule_trackers["FACE_A_A1"].state, RuleState.MONITORING)
+            res_counter = _feed(eng_counter, [_pkt("F", "A2", True), _pkt("F", "A2 COUNTER", True)])
+            self.assertEqual([r.result for r in res_counter], [InspectionResult.PASS])
+
+            # A hole that shares a connectivity rule with this step is a gallery neighbor.
+            path_gallery = _write_rules(tmp, rules=[
+                {
+                    "rule_id": "FACE_A_A1",
+                    "input": {"face": "A", "hole_id": "A1"},
+                    "expected_outputs": [{"face": "F", "hole_id": "A2", "mandatory": True}],
+                    "logic": "AND",
+                    "execution": "auto",
+                },
+                {
+                    "rule_id": "FACE_F_A2",
+                    "input": {"face": "F", "hole_id": "A2"},
+                    "expected_outputs": [{"face": "D", "hole_id": "G1", "mandatory": True}],
+                    "logic": "AND",
+                    "execution": "auto",
+                },
+            ])
+            eng_gallery = _started_engine(path_gallery)
+            eng_gallery.update_state(_pkt("F", "A2", True))
+            eng_gallery.update_state(_pkt("D", "G1", True))
+            self.assertEqual(eng_gallery._rule_trackers["FACE_A_A1"].state, RuleState.MONITORING)
+            res_gallery = _feed(eng_gallery, [_pkt("F", "A2", True), _pkt("D", "G1", True)])
+            self.assertEqual([r.result for r in res_gallery], [InspectionResult.PASS])
 
             # Negative control: if only an unrelated hole lights without expected F:A2, stay IDLE
             eng2 = _started_engine(path)
