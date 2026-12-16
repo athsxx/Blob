@@ -74,22 +74,28 @@ def _feed(eng: LogicEngine, packets, repeats=6, dt=0.03):
 
 
 class EngineIntegrityTests(unittest.TestCase):
-    def test_clean_signal_passes_and_stray_hole_blocks_pass(self):
+    def test_concentric_or_gallery_coillumination_never_blocks_guided_monitoring(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = _write_rules(tmp)
-            # Stray lit hole on another face while the expected output is lit -> no PASS
+            # In guided mode, co-illuminated concentric counterbores, dual-camera through-bores,
+            # or connected gallery exits (e.g. D:X9 alongside expected F:A2) must NOT veto
+            # RuleState.MONITORING or hide the verification bar, while still being recorded
+            # in non-blocking diagnostic telemetry (_last_guided_stray_holes).
             eng = _started_engine(path)
+            eng.update_state(_pkt("F", "A2", True))
+            eng.update_state(_pkt("D", "X9", True))
+            tracker = eng._rule_trackers["FACE_A_A1"]
+            self.assertEqual(tracker.state, RuleState.MONITORING)
+            self.assertIn("D_X9", eng._last_guided_stray_holes)
             res = _feed(eng, [_pkt("F", "A2", True), _pkt("D", "X9", True)])
-            self.assertEqual(res, [], "A stray lit hole must hold verification")
-            # Stray clears -> PASS within the dwell
-            res = _feed(eng, [_pkt("F", "A2", True), _pkt("D", "X9", False)])
             self.assertEqual([r.result for r in res], [InspectionResult.PASS])
             self.assertEqual(res[0].decision_source, "camera")
 
-            # Without any stray, the clean signal passes
+            # Negative control: if only an unrelated hole lights without expected F:A2, stay IDLE
             eng2 = _started_engine(path)
-            res2 = _feed(eng2, [_pkt("F", "A2", True)])
-            self.assertEqual([r.result for r in res2], [InspectionResult.PASS])
+            res2 = _feed(eng2, [_pkt("F", "A2", False), _pkt("D", "X9", True)])
+            self.assertEqual(res2, [])
+            self.assertEqual(eng2._rule_trackers["FACE_A_A1"].state, RuleState.IDLE)
 
     def test_held_frames_never_advance_dwell(self):
         with tempfile.TemporaryDirectory() as tmp:

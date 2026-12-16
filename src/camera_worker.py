@@ -14,6 +14,7 @@ Features:
 import cv2
 import numpy as np
 import os
+import re
 import json
 import time
 import sys
@@ -76,6 +77,21 @@ def _cv2_safe_text(text: str) -> str:
         .replace("Ã¸", "DIA ")
         .replace("Ø", "DIA ")
         .replace("ø", "DIA ")
+        .replace("→", "->")
+        .replace("°", "deg")
+    )
+
+
+_SR_NO_SUFFIX_RE = re.compile(r"\s*\(\s*SR\.?\s*NO\.?[^)]*\)", re.IGNORECASE)
+
+
+def _compact_overlay_hole_label(hole_id: str) -> str:
+    """Compact ASCII hole callout for active video pills (keeps full detail in side panel & tile header)."""
+    s = _clean_display_hole_id(hole_id)
+    s = _SR_NO_SUFFIX_RE.sub("", s).strip()
+    return (
+        s.replace("Ø", "D")
+        .replace("ø", "D")
         .replace("→", "->")
         .replace("°", "deg")
     )
@@ -317,10 +333,10 @@ class CameraWorker:
         self._last_track_time: float = 0.0
         self._track_frame_counter: int = 0
         
-        # Display frame size (send compressed frames to reduce IPC overhead)
+        # Display frame size (960x600 avoids 2x upscaling blur in Focus/Solo tiles while keeping IPC compact)
         self.display_size = (
-            int(self.capture_settings.get("display_width", 640)),
-            int(self.capture_settings.get("display_height", 400)),
+            int(self.capture_settings.get("display_width", 960)),
+            int(self.capture_settings.get("display_height", 600)),
         )
         self.last_detections = []  # Store last detections for display overlay
         
@@ -953,19 +969,25 @@ class CameraWorker:
         
         return result
     
-    def draw_overlays(self, frame: np.ndarray, detections: List[Dict]) -> np.ndarray:
-        """Draw ROI ellipses/circles and high-contrast white labels on frame."""
+    def draw_overlays(
+        self,
+        frame: np.ndarray,
+        detections: List[Dict],
+        coord_scale: float = 1.0,
+        include_hud: bool = True,
+    ) -> np.ndarray:
+        """Draw slim ROI rings and compact, regular-weight labels for active targets only."""
         display = frame.copy()
         h_frame, w_frame = display.shape[:2]
-        # Scale strokes and text proportionally to capture resolution (e.g. 1280x800 vs 640x400)
-        # so overlays stay crisp and legible after downscaling to dashboard tiles.
-        res_scale = max(1.0, min(2.5, w_frame / 640.0))
+        # Gentle typography scaling calibrated around 960px display buffer with 1px non-bold strokes.
+        ui_scale = max(0.85, min(1.30, w_frame / 960.0))
 
         # Map detections by hole_id for O(1) lookup
         det_map = {d['hole_id']: d for d in detections}
 
-        # Draw idle ROIs first and active (IN / OUT / laser OK) ROIs last so active labels are never occluded
+        # Draw idle ROIs first and active (IN / OUT / laser OK) ROIs last so active rings/labels sit on top
         ordered_rois = []
+        active_targets: List[Tuple[int, int, int, int]] = []
         for roi in self.rois:
             hole_id = roi['hole_id']
             hole_key = _hole_key(hole_id)
@@ -976,12 +998,23 @@ class CameraWorker:
             det = det_map.get(hole_id)
             light_seen = bool(det and det.get("laser"))
             is_active = bool(light_seen or is_input or is_output)
-            ordered_rois.append((is_active, is_input, is_output, light_seen, det, roi))
+            cx0, cy0, w0, h0, angle = self._scaled_roi(roi)
+            if abs(coord_scale - 1.0) > 1e-4:
+                cx = int(round(cx0 * coord_scale))
+                cy = int(round(cy0 * coord_scale))
+                w = max(2, int(round(w0 * coord_scale)))
+                h = max(2, int(round(h0 * coord_scale)))
+            else:
+                cx, cy, w, h = cx0, cy0, w0, h0
+            if is_input or is_output:
+                active_targets.append((cx, cy, w, h))
+            ordered_rois.append((is_active, is_input, is_output, light_seen, det, roi, cx, cy, w, h, angle))
         ordered_rois.sort(key=lambda item: 1 if item[0] else 0)
 
-        for is_active, is_input, is_output, light_seen, det, roi in ordered_rois:
+        placed_pills: List[Tuple[int, int, int, int]] = []
+
+        for is_active, is_input, is_output, light_seen, det, roi, cx, cy, w, h, angle in ordered_rois:
             hole_id = roi['hole_id']
-            cx, cy, w, h, angle = self._scaled_roi(roi)
 
             # Desaturated industrial instrument overlay colors (BGR):
             # Sage = laser detected, Steel-Blue = active insert, Ochre = expected output, Technical Silver = idle.
@@ -992,18 +1025,32 @@ class CameraWorker:
             elif is_output:
                 color = (88, 172, 214)
             else:
-                color = (218, 222, 226)
+                color = (224, 228, 234)
 
-            thickness = max(2, int(round((2.6 if is_active else 1.4) * res_scale)))
-            halo_thick = thickness + max(2, int(round(1.6 * res_scale)))
+            # Slim strokes keep tiny r=5..7px counterbores open so green laser dots remain clearly visible
+            thickness = max(1, int(round(1.5 * ui_scale))) if is_active else 1
+            halo_thick = thickness + 2
 
-            # Dark outer halo keeps both idle and active ROI rings legible over bright glare or dark metal
             if w == h:
                 cv2.circle(display, (cx, cy), w, (14, 16, 22), halo_thick, cv2.LINE_AA)
                 cv2.circle(display, (cx, cy), w, color, thickness, cv2.LINE_AA)
             else:
                 cv2.ellipse(display, (cx, cy), (w, h), angle, 0, 360, (14, 16, 22), halo_thick, cv2.LINE_AA)
                 cv2.ellipse(display, (cx, cy), (w, h), angle, 0, 360, color, thickness, cv2.LINE_AA)
+
+            # Idle ROIs render subtle rings only (zero text snow/clutter on dense 28-hole faces)
+            if not is_active:
+                continue
+
+            # Suppress duplicate text pill on a non-target concentric inner ROI (e.g. SEC. M-M COUNTER
+            # inside SEC. M-M) when an active step target encloses its center; its green ring still shows.
+            if not (is_input or is_output) and active_targets:
+                inside_target = any(
+                    ((cx - tcx) ** 2 + (cy - tcy) ** 2) <= (max(tw_r, th_r) ** 2)
+                    for tcx, tcy, tw_r, th_r in active_targets
+                )
+                if inside_target:
+                    continue
 
             if is_input and is_output:
                 prefix = "IN/OUT "
@@ -1013,76 +1060,83 @@ class CameraWorker:
                 prefix = "OUT "
             else:
                 prefix = ""
-            label = f"{prefix}{hole_id}"
-            if det and det.get("laser"):
+            compact_hole = _compact_overlay_hole_label(hole_id)
+            label = f"{prefix}{compact_hole}"
+            if light_seen:
                 label += " OK"
-            safe_lbl = _cv2_safe_text(label)
 
-            font_scale = (0.54 if is_active else 0.36) * res_scale
-            font_thick = max(1, int(round((1.5 if is_active else 1.05) * res_scale)))
-            pad_x = max(4, int(round(4 * res_scale)))
-            pad_y = max(3, int(round(3 * res_scale)))
-            gap_y = max(5, int(round(6 * res_scale)))
-            (tw, th), baseline = cv2.getTextSize(safe_lbl, cv2.FONT_HERSHEY_SIMPLEX, font_scale, font_thick)
+            # Always font_thick = 1 (crisp, regular weight; never bold/chunky Hershey strokes)
+            font_scale = round(0.40 * ui_scale, 3)
+            font_thick = 1
+            pad_x = max(3, int(round(4 * ui_scale)))
+            pad_y = max(2, int(round(2.5 * ui_scale)))
+            gap = max(4, int(round(5 * ui_scale)))
+            (tw, th), baseline = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, font_thick)
 
-            tx = max(pad_x + 2, min(cx - tw // 2, w_frame - tw - pad_x - 4))
-            ty = cy - max(w, h) - gap_y
-            if ty - th - pad_y < 4:
-                ty = min(h_frame - int(round(28 * res_scale)), cy + max(w, h) + th + gap_y)
+            rad_x, rad_y = max(4, w), max(4, h)
+            candidates = [
+                (cx - tw // 2, cy - rad_y - gap - baseline),                    # above
+                (cx - tw // 2, cy + rad_y + th + gap),                          # below
+                (cx + rad_x + gap + pad_x, cy + th // 2),                       # right
+                (cx - rad_x - gap - tw - pad_x, cy + th // 2),                  # left
+            ]
 
-            if is_active:
-                x1 = max(2, tx - pad_x)
-                y1 = max(2, ty - th - pad_y)
-                x2 = min(w_frame - 2, tx + tw + pad_x)
-                y2 = min(h_frame - 2, ty + baseline + pad_y)
-                border_w = max(1, int(round(1.5 * res_scale)))
-                cv2.rectangle(display, (x1, y1), (x2, y2), (22, 25, 31), -1)
-                cv2.rectangle(display, (x1, y1), (x2, y2), color, border_w)
-                cv2.putText(
-                    display,
-                    safe_lbl,
-                    (tx, ty),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    font_scale,
-                    (236, 238, 242),
-                    font_thick,
-                    cv2.LINE_AA,
+            best_box = None
+            best_pos = None
+            for cand_tx, cand_ty in candidates:
+                tx = max(pad_x + 2, min(cand_tx, w_frame - tw - pad_x - 3))
+                ty = max(th + pad_y + 2, min(cand_ty, h_frame - baseline - pad_y - 3))
+                bx1 = max(1, tx - pad_x)
+                by1 = max(1, ty - th - pad_y)
+                bx2 = min(w_frame - 2, tx + tw + pad_x)
+                by2 = min(h_frame - 2, ty + baseline + pad_y)
+                overlaps = any(
+                    not (bx2 + 2 < ox1 or bx1 - 2 > ox2 or by2 + 2 < oy1 or by1 - 2 > oy2)
+                    for ox1, oy1, ox2, oy2 in placed_pills
                 )
-            else:
-                # Crisp white text with dark outline keeps dense faces (e.g. Face B 27 holes) readable without blocking holes
-                outline_thick = font_thick + max(2, int(round(2.0 * res_scale)))
-                cv2.putText(
-                    display,
-                    safe_lbl,
-                    (tx, ty),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    font_scale,
-                    (12, 14, 18),
-                    outline_thick,
-                    cv2.LINE_AA,
-                )
-                cv2.putText(
-                    display,
-                    safe_lbl,
-                    (tx, ty),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    font_scale,
-                    (255, 255, 255),
-                    font_thick,
-                    cv2.LINE_AA,
-                )
+                if best_box is None:
+                    best_box = (bx1, by1, bx2, by2)
+                    best_pos = (tx, ty)
+                if not overlaps:
+                    best_box = (bx1, by1, bx2, by2)
+                    best_pos = (tx, ty)
+                    break
 
-        # Draw target indicator banner with dark backdrop and crisp white text
+            x1, y1, x2, y2 = best_box
+            tx, ty = best_pos
+            placed_pills.append((x1, y1, x2, y2))
+
+            # Semi-translucent dark slate pill (78% alpha) with 1px hairline border
+            if x2 > x1 and y2 > y1:
+                roi_patch = display[y1:y2 + 1, x1:x2 + 1]
+                bg = np.full_like(roi_patch, (20, 23, 29))
+                cv2.addWeighted(bg, 0.78, roi_patch, 0.22, 0.0, dst=roi_patch)
+            cv2.rectangle(display, (x1, y1), (x2, y2), color, 1)
+            cv2.putText(
+                display,
+                label,
+                (tx, ty),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                font_scale,
+                (234, 237, 242),
+                font_thick,
+                cv2.LINE_AA,
+            )
+
+        if not include_hud:
+            return display
+
+        # Compact standalone HUD (omitted on PyQt6 dashboard where CameraWidget._header_bar displays this)
         banner_text, banner_color = self._build_overlay_banner()
         banner_right_x = 0
         if banner_text and banner_color:
-            b_scale = 0.56 * res_scale
-            b_thick = max(1, int(round(1.5 * res_scale)))
-            b_pad_x = max(6, int(round(6 * res_scale)))
-            b_pad_y = max(4, int(round(4 * res_scale)))
+            b_scale = round(0.42 * ui_scale, 3)
+            b_thick = 1
+            b_pad_x = max(5, int(round(5 * ui_scale)))
+            b_pad_y = max(3, int(round(3 * ui_scale)))
             (bw, bh), bbase = cv2.getTextSize(banner_text, cv2.FONT_HERSHEY_SIMPLEX, b_scale, b_thick)
-            bx = max(8, int(round(10 * res_scale)))
-            by = h_frame - max(10, int(round(12 * res_scale)))
+            bx = max(8, int(round(10 * ui_scale)))
+            by = h_frame - max(8, int(round(10 * ui_scale)))
             banner_right_x = min(w_frame - 4, bx + bw + b_pad_x)
             cv2.rectangle(
                 display,
@@ -1096,7 +1150,7 @@ class CameraWorker:
                 (bx - b_pad_x, by - bh - b_pad_y),
                 (banner_right_x, by + bbase + b_pad_y),
                 banner_color,
-                max(1, int(round(1.2 * res_scale))),
+                1,
             )
             cv2.putText(
                 display,
@@ -1104,25 +1158,24 @@ class CameraWorker:
                 (bx, by),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 b_scale,
-                (236, 238, 242),
+                (234, 237, 242),
                 b_thick,
                 cv2.LINE_AA,
             )
 
-        # Draw compact tracking status pill in bottom-right (or top-right if bottom-left banner is wide)
         pill_text, pill_color = self._build_tracking_pill()
         if pill_text and pill_color:
-            p_scale = 0.44 * res_scale
-            p_thick = max(1, int(round(1.3 * res_scale)))
-            p_pad_x = max(5, int(round(6 * res_scale)))
-            p_pad_y = max(3, int(round(4 * res_scale)))
+            p_scale = round(0.38 * ui_scale, 3)
+            p_thick = 1
+            p_pad_x = max(4, int(round(5 * ui_scale)))
+            p_pad_y = max(3, int(round(3 * ui_scale)))
             (pw, ph), pbase = cv2.getTextSize(pill_text, cv2.FONT_HERSHEY_SIMPLEX, p_scale, p_thick)
-            margin_x = max(8, int(round(10 * res_scale)))
+            margin_x = max(8, int(round(10 * ui_scale)))
             px = max(8, w_frame - pw - p_pad_x - margin_x)
-            py = h_frame - max(10, int(round(12 * res_scale)))
+            py = h_frame - max(8, int(round(10 * ui_scale)))
             pill_left_x = max(2, px - p_pad_x)
-            if banner_right_x > 0 and pill_left_x <= banner_right_x + max(6, int(round(8 * res_scale))):
-                py = ph + p_pad_y + max(8, int(round(8 * res_scale)))
+            if banner_right_x > 0 and pill_left_x <= banner_right_x + max(6, int(round(8 * ui_scale))):
+                py = ph + p_pad_y + max(8, int(round(8 * ui_scale)))
             cv2.rectangle(
                 display,
                 (pill_left_x, max(2, py - ph - p_pad_y)),
@@ -1135,7 +1188,7 @@ class CameraWorker:
                 (pill_left_x, max(2, py - ph - p_pad_y)),
                 (min(w_frame - 2, px + pw + p_pad_x), min(h_frame - 2, py + pbase + p_pad_y)),
                 pill_color,
-                max(1, int(round(1.2 * res_scale))),
+                1,
             )
             cv2.putText(
                 display,
@@ -1143,7 +1196,7 @@ class CameraWorker:
                 (px, py),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 p_scale,
-                (236, 238, 242),
+                (234, 237, 242),
                 p_thick,
                 cv2.LINE_AA,
             )
@@ -1433,18 +1486,26 @@ class CameraWorker:
                     fh, fw = frame.shape[:2]
                     if not self._masks_built or self._frame_size != (fh, fw):
                         self._build_roi_masks(fh, fw)
-                    display_frame = self.draw_overlays(frame, self.last_detections)
                     dw, dh = self.display_size
-                    fh, fw = display_frame.shape[:2]
                     fit = min(dw / float(fw), dh / float(fh), 1.0) if fw and fh else 1.0
                     if fit < 0.999:
-                        small = cv2.resize(
-                            display_frame,
+                        base_disp = cv2.resize(
+                            frame,
                             (max(1, int(round(fw * fit))), max(1, int(round(fh * fit)))),
                             interpolation=cv2.INTER_AREA,
                         )
                     else:
-                        small = display_frame
+                        base_disp = frame
+                        fit = 1.0
+                    # Draw overlays at display buffer resolution (960x540 / 960x600) with exact
+                    # coord_scale=fit so 1px strokes never get blurred by post-draw downsampling,
+                    # and omit duplicate bottom HUD banners already shown in CameraWidget._header_bar.
+                    small = self.draw_overlays(
+                        base_disp,
+                        self.last_detections,
+                        coord_scale=fit,
+                        include_hud=False,
+                    )
                     self.display_queue.put_nowait((f"CAM_{self.face}", small))
                     self.last_display_time = now
                 except Exception as exc:

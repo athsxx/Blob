@@ -47,7 +47,7 @@ from camera_worker import camera_worker_process
 from capture_profile import attach_hubs, interleave_by_hub, load_capture_profile
 from camera_indexer import resolve_camera_indices, check_port_map_exists, load_port_map
 from dashboard import create_dashboard, HAS_PYQT6
-from logic_engine import LogicEngine
+from logic_engine import LogicEngine, RuleState
 from step_advance import StepAdvanceController
 from logger import get_logger
 from voice_assistant import VoiceAssistant
@@ -489,8 +489,8 @@ def main():
             "min_width": 0,
             "target_fps": capture_fps,
             "display_fps": capture_fps,
-            "display_width": 640,
-            "display_height": 400,
+            "display_width": 960,
+            "display_height": 600,
             "roi_calib_width": width,
             "roi_calib_height": height,
             "reject_high_res": False,
@@ -1013,6 +1013,20 @@ def main():
                         # Show monitoring status (rules counting up to 2s window)
                         monitoring = engine.get_monitoring_status()
                         dashboard.update_monitoring(monitoring)
+                        if (
+                            engine.guided_mode
+                            and engine._running
+                            and not engine._paused
+                            and hasattr(dashboard, 'update_monitoring_progress')
+                        ):
+                            active_tr = engine._rule_trackers.get(engine._active_rule_id)
+                            if active_tr is not None and active_tr.state == RuleState.MONITORING:
+                                elapsed_m = max(0.0, time.time() - active_tr.monitoring_start)
+                                pct_m = min(
+                                    100,
+                                    int((elapsed_m / max(0.01, active_tr.stable_window_s)) * 100),
+                                )
+                                dashboard.update_monitoring_progress(pct_m)
 
                         for eval_result in evaluations:
                             logger.log_inspection(eval_result.to_dict())
@@ -1055,25 +1069,28 @@ def main():
                 except queue.Empty:
                     pass
 
-                # Update monitoring progress in instruction panel
+                # Update monitoring progress in instruction panel (direct active-tracker sync)
                 if engine.guided_mode and engine._running and not engine._paused and hasattr(dashboard, 'update_monitoring_progress'):
-                    monitoring = engine.get_monitoring_status()
-                    if monitoring:
-                        m = monitoring[0]
-                        pct = int(m.get('progress', 0) * 100)
-                        dashboard.update_monitoring_progress(pct)
-                    else:
-                        # Check if we're in MONITORING state (guided mode auto-starts)
-                        current_step = engine.get_current_guided_step()
-                        if current_step:
-                            active_rule_id = engine._active_rule_id
-                            tracker = engine._rule_trackers.get(active_rule_id)
-                            if tracker:
-                                from logic_engine import RuleState
-                                if tracker.state == RuleState.MONITORING:
-                                    elapsed = time.time() - tracker.monitoring_start
-                                    pct = min(100, int((elapsed / tracker.stable_window_s) * 100))
-                                    dashboard.update_monitoring_progress(pct)
+                    current_step = engine.get_current_guided_step()
+                    if current_step:
+                        active_rule_id = engine._active_rule_id
+                        tracker = engine._rule_trackers.get(active_rule_id)
+                        if tracker is not None:
+                            if tracker.state == RuleState.MONITORING:
+                                elapsed = max(0.0, time.time() - tracker.monitoring_start)
+                                pct = min(100, int((elapsed / max(0.01, tracker.stable_window_s)) * 100))
+                                dashboard.update_monitoring_progress(pct)
+                            elif (
+                                tracker.state == RuleState.IDLE
+                                and not step_timed_out[0]
+                                and not _step_is_manual()
+                            ):
+                                panel = getattr(dashboard, "instruction_panel", None)
+                                if getattr(panel, "_visual_state", "") == "monitoring":
+                                    if hasattr(dashboard, "reset_monitoring_to_waiting"):
+                                        dashboard.reset_monitoring_to_waiting(int(step_timeout_remaining[0]))
+                                    elif panel is not None:
+                                        panel.set_waiting()
 
                 # Check if any workers died
                 alive = [p for p in processes if p.is_alive()]

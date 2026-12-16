@@ -304,10 +304,10 @@ if HAS_PYQT6:
             self.feed_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self.feed_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
             self.feed_label.setMinimumSize(80, 56)
-            self.feed_label.setText(f"{label_text}\nNO SIGNAL")
+            self.feed_label.setText("No signal")
             self.feed_label.setStyleSheet(
-                "background-color: #121418; color: #CBD5E1; "
-                "font-family: 'Cascadia Mono', 'Consolas', monospace; font-size: 11.5px; font-weight: 600;"
+                "background-color: #121418; color: #6B7280; "
+                "font-family: 'Segoe UI', 'Inter', sans-serif; font-size: 10.5px; font-weight: 400;"
             )
             self.feed_label.setToolTip(
                 "Aspect-preserved live preview. Double-click tile to pin Solo 1×1 inspect."
@@ -325,7 +325,7 @@ if HAS_PYQT6:
             if not assigned:
                 self._last_pixmap = None
                 self.feed_label.setPixmap(QPixmap())
-                self.feed_label.setText(f"{text}\nNO CAMERA")
+                self.feed_label.setText("No camera")
                 self._fps_lbl.setText("—")
 
         def _refresh_visual_state(self) -> None:
@@ -347,36 +347,36 @@ if HAS_PYQT6:
             if laser_ok:
                 self._role_badge.setText("LASER OK")
                 self._role_badge.setStyleSheet(
-                    "background-color: #232730; color: #64C48E; border: 1px solid #3B414E; "
-                    "font-size: 9.5px; font-weight: 700; padding: 1px 5px; border-radius: 2px;"
+                    "background-color: #1F2824; color: #64C48E; border: 1px solid #335443; "
+                    "font-size: 9px; font-weight: 600; padding: 0px 4px; border-radius: 2px;"
                 )
                 self._role_badge.show()
             elif stray:
                 self._role_badge.setText("STRAY")
                 self._role_badge.setStyleSheet(
-                    "background-color: #351F21; color: #DF7A7A; border: 1px solid #C86464; "
-                    "font-size: 9.5px; font-weight: 700; padding: 1px 5px; border-radius: 2px;"
+                    "background-color: #2E1D1F; color: #DF7A7A; border: 1px solid #9E4E4E; "
+                    "font-size: 9px; font-weight: 600; padding: 0px 4px; border-radius: 2px;"
                 )
                 self._role_badge.show()
             elif role == "input":
                 self._role_badge.setText("INSERT")
                 self._role_badge.setStyleSheet(
-                    "background-color: #232730; color: #78B0DC; border: 1px solid #3B414E; "
-                    "font-size: 9.5px; font-weight: 700; padding: 1px 5px; border-radius: 2px;"
+                    "background-color: #22262E; color: #78B0DC; border: 1px solid #353B47; "
+                    "font-size: 9px; font-weight: 500; padding: 0px 4px; border-radius: 2px;"
                 )
                 self._role_badge.show()
             elif role == "output":
                 self._role_badge.setText("OUTPUT")
                 self._role_badge.setStyleSheet(
-                    "background-color: #232730; color: #D9AA5B; border: 1px solid #3B414E; "
-                    "font-size: 9.5px; font-weight: 700; padding: 1px 5px; border-radius: 2px;"
+                    "background-color: #22262E; color: #D9AA5B; border: 1px solid #353B47; "
+                    "font-size: 9px; font-weight: 500; padding: 0px 4px; border-radius: 2px;"
                 )
                 self._role_badge.show()
             elif role == "both":
                 self._role_badge.setText("IN + OUT")
                 self._role_badge.setStyleSheet(
-                    "background-color: #232730; color: #E2E8F0; border: 1px solid #3B414E; "
-                    "font-size: 9.5px; font-weight: 700; padding: 1px 5px; border-radius: 2px;"
+                    "background-color: #22262E; color: #D8DCE3; border: 1px solid #353B47; "
+                    "font-size: 9px; font-weight: 500; padding: 0px 4px; border-radius: 2px;"
                 )
                 self._role_badge.show()
             else:
@@ -392,7 +392,7 @@ if HAS_PYQT6:
                 self._full_target_text = str(hole_id)
                 self._target_lbl.setToolTip(self._full_target_text)
                 self._target_lbl.setStyleSheet(
-                    "color: #CBD5E1; font-size: 10.5px; font-weight: 500; background: transparent;"
+                    "color: #C4CAD4; font-size: 10px; font-weight: 400; background: transparent;"
                 )
                 self._target_lbl.show()
                 self._update_elided_target()
@@ -483,32 +483,36 @@ if HAS_PYQT6:
                 return
             self._last_track_key = track_key
             if state == "locked":
+                if ix == 0 and iy == 0:
+                    self._track_lbl.setText("")
+                    self._track_lbl.hide()
+                    return
                 self._track_lbl.setText(f"{ix:+d},{iy:+d}px")
                 self._track_lbl.setStyleSheet(
-                    "background-color: #232730; color: #64C48E; border: 1px solid #3B414E; "
+                    "background-color: #22262E; color: #84C9A3; border: 1px solid #343A46; "
                     "font-family: 'Cascadia Mono', 'Consolas', monospace; "
-                    "font-size: 9.5px; font-weight: 700; padding: 1px 5px; border-radius: 2px;"
+                    "font-size: 9px; font-weight: 500; padding: 0px 4px; border-radius: 2px;"
                 )
             elif state == "frozen":
                 self._track_lbl.setText("HOLD")
                 self._track_lbl.setStyleSheet(
-                    "background-color: #232730; color: #D9AA5B; border: 1px solid #3B414E; "
+                    "background-color: #22262E; color: #D9AA5B; border: 1px solid #343A46; "
                     "font-family: 'Cascadia Mono', 'Consolas', monospace; "
-                    "font-size: 9.5px; font-weight: 700; padding: 1px 5px; border-radius: 2px;"
+                    "font-size: 9px; font-weight: 500; padding: 0px 4px; border-radius: 2px;"
                 )
             elif state == "out_of_range":
                 self._track_lbl.setText("LIMIT")
                 self._track_lbl.setStyleSheet(
-                    "background-color: #351F21; color: #DF7A7A; border: 1px solid #C86464; "
+                    "background-color: #2E1D1F; color: #DF7A7A; border: 1px solid #9E4E4E; "
                     "font-family: 'Cascadia Mono', 'Consolas', monospace; "
-                    "font-size: 9.5px; font-weight: 700; padding: 1px 5px; border-radius: 2px;"
+                    "font-size: 9px; font-weight: 600; padding: 0px 4px; border-radius: 2px;"
                 )
             else:
                 self._track_lbl.setText("LOST")
                 self._track_lbl.setStyleSheet(
-                    "background-color: #351F21; color: #DF7A7A; border: 1px solid #C86464; "
+                    "background-color: #2E1D1F; color: #DF7A7A; border: 1px solid #9E4E4E; "
                     "font-family: 'Cascadia Mono', 'Consolas', monospace; "
-                    "font-size: 9.5px; font-weight: 700; padding: 1px 5px; border-radius: 2px;"
+                    "font-size: 9px; font-weight: 600; padding: 0px 4px; border-radius: 2px;"
                 )
             self._track_lbl.show()
 
@@ -1368,7 +1372,28 @@ if HAS_PYQT6:
                 f"QProgressBar::chunk {{ background-color: {c['accent']}; border-radius: 2px; }}"
             )
             self.monitor_bar.show()
-            self.monitor_bar.setValue(pct)
+            self.monitor_bar.setValue(max(0, min(100, int(pct))))
+
+        def reset_monitoring_to_waiting(self, remaining_s: Optional[int] = None) -> None:
+            """Return from mid-dwell monitoring back to waiting while preserving remaining step timeout."""
+            if self._current_manual:
+                self.monitor_bar.hide()
+                return
+            c = theme_tokens()
+            rem = int(self._last_countdown_s if remaining_s is None else remaining_s)
+            rem = max(0, min(60, rem))
+            self._visual_state = "waiting"
+            self._last_countdown_s = rem
+            self._hide_manual_buttons()
+            self.status_lbl.setText("Waiting for laser")
+            self.status_lbl.setStyleSheet(f"color: {c['ink_secondary']}; font-size: 17px; font-weight: 700;")
+            self.monitor_bar.hide()
+            self.monitor_bar.setValue(0)
+            self.countdown_lbl.show()
+            self.countdown_lbl.setText(f"Time left: {rem} s")
+            self.timeout_bar.show()
+            self.timeout_bar.setValue(rem * 10)
+            self._update_timeout_bar_color(rem)
 
         def set_pass(self) -> None:
             c = theme_tokens()
@@ -4560,6 +4585,9 @@ if HAS_PYQT6:
         def update_monitoring_progress(self, pct: int) -> None:
             self.instruction_panel.set_monitoring(pct)
 
+        def reset_monitoring_to_waiting(self, remaining_s: Optional[int] = None) -> None:
+            self.instruction_panel.reset_monitoring_to_waiting(remaining_s)
+
         def update_frame(self, camera_id: str, frame: np.ndarray) -> None:
             w = self.camera_widgets.get(camera_id)
             if w:
@@ -4830,6 +4858,8 @@ if HAS_PYQT6:
         def _on_pause(self) -> None:
             self._paused = True
             self.instruction_panel.reveal_manual_actions(False)
+            if self.instruction_panel._visual_state == "monitoring":
+                self.instruction_panel.reset_monitoring_to_waiting()
             self.sig_pause.emit()
             self.btn_pause.setEnabled(False)
             self.btn_pause.hide()
@@ -4939,6 +4969,9 @@ class OpenCVDashboard:
         pass
 
     def update_monitoring_progress(self, pct):
+        pass
+
+    def reset_monitoring_to_waiting(self, remaining_s=None):
         pass
 
     def set_rule_ids(self, rule_ids):

@@ -590,19 +590,19 @@ QFrame#cameraGridFrame {{
     border: none;
 }}
 QLabel#cameraLegend {{
-    color: #D1D5DB;
-    font-size: 11.5px;
-    font-weight: 500;
+    color: #C4CAD4;
+    font-size: 11px;
+    font-weight: 400;
     background: transparent;
 }}
 QPushButton#stageBtn {{
     background-color: #22252C;
-    color: #D1D5DB;
-    border: 1px solid #343944;
+    color: #C4CAD4;
+    border: 1px solid #323742;
     border-radius: 3px;
     padding: 2px 8px;
-    font-size: 11px;
-    font-weight: 600;
+    font-size: 10.5px;
+    font-weight: 500;
     min-height: 18px;
 }}
 QPushButton#stageBtn:hover {{
@@ -645,20 +645,20 @@ QFrame#idlePillBar {{
     border-radius: 3px;
 }}
 QLabel#idlePillTitle {{
-    color: #9CA3AF;
-    font-size: 11px;
-    font-weight: 600;
+    color: #8E96A4;
+    font-size: 10.5px;
+    font-weight: 500;
     background: transparent;
 }}
 QPushButton#idleHealthPill {{
-    background-color: #232730;
-    color: #CBD5E1;
-    border: 1px solid #363C49;
+    background-color: #21252D;
+    color: #C4CAD4;
+    border: 1px solid #323844;
     border-radius: 3px;
-    padding: 1px 8px;
+    padding: 1px 7px;
     font-family: 'Cascadia Mono', 'Consolas', 'Menlo', monospace;
-    font-size: 10.5px;
-    font-weight: 600;
+    font-size: 10px;
+    font-weight: 500;
     min-height: 18px;
 }}
 QPushButton#idleHealthPill:hover {{
@@ -702,35 +702,35 @@ QFrame#cameraTileHeader {{
     border-bottom: 1px solid #262A32;
 }}
 QLabel#tileFaceLabel {{
-    color: #ECEEF2;
-    font-size: 10.5px;
-    font-weight: 600;
-    background: transparent;
-}}
-QLabel#tileTargetLabel {{
-    color: #CBD5E1;
-    font-size: 10.5px;
+    color: #D8DCE3;
+    font-size: 10px;
     font-weight: 500;
     background: transparent;
 }}
-QLabel#tileFpsLabel {{
-    color: #9CA3AF;
-    font-family: 'Cascadia Mono', 'Consolas', 'Menlo', monospace;
+QLabel#tileTargetLabel {{
+    color: #C4CAD4;
     font-size: 10px;
-    font-weight: 600;
+    font-weight: 400;
+    background: transparent;
+}}
+QLabel#tileFpsLabel {{
+    color: #7D8594;
+    font-family: 'Cascadia Mono', 'Consolas', 'Menlo', monospace;
+    font-size: 9.5px;
+    font-weight: 400;
     background: transparent;
 }}
 QLabel#tileRoleBadge {{
-    font-size: 9.5px;
-    font-weight: 700;
-    padding: 1px 5px;
+    font-size: 9px;
+    font-weight: 500;
+    padding: 0px 4px;
     border-radius: 2px;
 }}
 QLabel#tileTrackBadge {{
     font-family: 'Cascadia Mono', 'Consolas', 'Menlo', monospace;
-    font-size: 9.5px;
-    font-weight: 700;
-    padding: 1px 5px;
+    font-size: 9px;
+    font-weight: 500;
+    padding: 0px 4px;
     border-radius: 2px;
 }}
 QFrame#insertCard {{

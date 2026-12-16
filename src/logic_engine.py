@@ -222,37 +222,44 @@ class GlobalState:
         if bool(camera_result.get('is_held_frame', False)):
             return
         
-        # Update ROI states
+        # Update ROI states (aggregate canonical keys via OR within the packet so
+        # two concentric/aliased ROIs on the same face never clobber a True detection)
+        canon_packet_detected: Dict[str, bool] = {}
+        canon_packet_conf: Dict[str, float] = {}
+        now_t = time.time()
         for det in camera_result.get('detections', []):
             hole_id = det.get('hole_id', '')
             roi_key = f"{face}_{hole_id}"
             canon_key = f"{face}_{_engine_hole_key(hole_id)}"
             
-            is_detected = det.get('laser', False)
-            confidence = det.get('confidence', 0.0)
+            is_detected = bool(det.get('laser', False))
+            confidence = float(det.get('confidence', 0.0) or 0.0)
             
-            # Track state change
+            # Track state change on exact ROI key
             was_detected = self.roi_states.get(roi_key, False)
-            
             if is_detected and not was_detected:
-                # New detection - record timestamp
-                now_t = time.time()
                 self.detection_times[roi_key] = now_t
-                self.detection_times[canon_key] = now_t
             elif not is_detected and was_detected:
-                # Lost detection - clear timestamp
                 self.detection_times.pop(roi_key, None)
-                self.detection_times.pop(canon_key, None)
             
             self.roi_states[roi_key] = is_detected
-            self.roi_states[canon_key] = is_detected
             self.confidences[roi_key] = confidence
-            self.confidences[canon_key] = confidence
+            canon_packet_detected[canon_key] = canon_packet_detected.get(canon_key, False) or is_detected
+            canon_packet_conf[canon_key] = max(canon_packet_conf.get(canon_key, 0.0), confidence)
             
             # If detected, mark as completed (for sequence)
             if is_detected:
                 self.completed_targets.add(roi_key)
                 self.completed_targets.add(canon_key)
+
+        for canon_key, is_det in canon_packet_detected.items():
+            was_canon = self.roi_states.get(canon_key, False)
+            if is_det and not was_canon:
+                self.detection_times[canon_key] = now_t
+            elif not is_det and was_canon:
+                self.detection_times.pop(canon_key, None)
+            self.roi_states[canon_key] = is_det
+            self.confidences[canon_key] = canon_packet_conf.get(canon_key, 0.0)
     
     def get_detected_holes(self) -> Set[str]:
         """Get all currently detected hole IDs."""
@@ -321,6 +328,7 @@ class LogicEngine:
         self._guided_sequence: List[Dict] = []   # built by build_guided_sequence()
         self._guided_step_index: int = 0          # current step index
         self._active_rule_id: Optional[str] = None  # rule being evaluated now
+        self._last_guided_stray_holes: List[str] = []  # non-blocking co-illuminated hole telemetry
         
         # Load rules
         self.load_rules(rules_file)
@@ -525,9 +533,17 @@ class LogicEngine:
                 expected_output_keys.add(f"{out_face}_{out_hole}")
                 expected_output_keys.add(f"{out_face}_{canon_out}")
 
+        def _canon_state_key(state_key: str) -> str:
+            face_part, _, hole_part = str(state_key).partition("_")
+            return f"{face_part}_{_engine_hole_key(hole_part)}"
+
+        expected_output_canon = {_canon_state_key(k) for k in expected_output_keys}
         all_detected = self.global_state.get_detected_holes()
-        # Only keep detections that are expected outputs for this rule
-        filtered_detected = {h for h in all_detected if h in expected_output_keys}
+        # Only keep detections that match expected outputs for this rule (exact or canonical)
+        filtered_detected = {
+            h for h in all_detected
+            if h in expected_output_keys or _canon_state_key(h) in expected_output_canon
+        }
 
         results = []
         input_face = rule.get('input', {}).get('face', '')
@@ -545,16 +561,13 @@ class LogicEngine:
             allowed_input_keys.add(f"{input_face}_{input_hole}")
             allowed_input_keys.add(f"{input_face}_{canon_in}")
 
-        def _canon_state_key(state_key: str) -> str:
-            face_part, _, hole_part = str(state_key).partition("_")
-            return f"{face_part}_{_engine_hole_key(hole_part)}"
-
         allowed_canon = {
             _canon_state_key(k) for k in (expected_output_keys | allowed_input_keys)
         }
         stray_detected = {
             k for k in all_detected if _canon_state_key(k) not in allowed_canon
         }
+        self._last_guided_stray_holes = sorted(stray_detected)
 
         # Check outputs using helper function
         expected_keys, detected_keys, missing_keys = self._check_outputs(
@@ -568,8 +581,12 @@ class LogicEngine:
         else:  # OR
             outputs_valid = bool(expected_keys) and len(detected_keys) > 0
 
-        # Reject verification whenever any unexpected (stray/cross-drilled/flood) hole is lit.
-        signal_valid = outputs_valid and not stray_detected
+        # Guided mode verifies the active step's expected outputs directly.
+        # Concentric counterbores (e.g. SEC. M-M COUNTER inside SEC. M-M), dual-view
+        # through-bores (e.g. B/D CENTRE HOLE, C/F A24), and shared internal gallery
+        # exits legitimately co-illuminate on hydraulic manifolds and must NOT block
+        # RuleState.MONITORING or hide the verification progress bar.
+        signal_valid = outputs_valid
 
         if tracker.state == RuleState.IDLE:
             if signal_valid:
