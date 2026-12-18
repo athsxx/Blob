@@ -27,6 +27,12 @@ VALID_FACES = frozenset("ABCDEF")
 # Default sustained detection window (seconds)
 DEFAULT_STABLE_WINDOW_S = 2.0
 
+# A latched "laser on" stops counting once the camera that reported it has been
+# silent this long. At 5 fps a frame is 0.2s, so 0.75s still covers a few
+# dropped frames. Longer silence must not let the other cameras finish the
+# pass window on a hit that nobody is still seeing.
+DETECTION_FRESH_S = 0.75
+
 
 def _engine_hole_key(value: Any) -> str:
     """
@@ -197,6 +203,11 @@ class GlobalState:
     
     # Completed targets (for guided sequence): "Face_HoleID"
     completed_targets: Set[str] = field(default_factory=set)
+
+    # "Face_HoleID" -> time.time() of the last packet that still saw the laser.
+    # roi_states stays True until an explicit "off" arrives, which never comes
+    # if that camera stalls. Readers must ignore a hit older than DETECTION_FRESH_S.
+    last_positive: Dict[str, float] = field(default_factory=dict)
     
     def update_from_detection(self, camera_result: Dict[str, Any]):
         """
@@ -218,6 +229,8 @@ class GlobalState:
             for k in [rk for rk in self.roi_states if rk.startswith(prefix)]:
                 self.roi_states[k] = False
                 self.detection_times.pop(k, None)
+            for k in [rk for rk in self.last_positive if rk.startswith(prefix)]:
+                self.last_positive.pop(k, None)
             return
         if bool(camera_result.get('is_held_frame', False)):
             return
@@ -244,6 +257,10 @@ class GlobalState:
             
             self.roi_states[roi_key] = is_detected
             self.confidences[roi_key] = confidence
+            if is_detected:
+                self.last_positive[roi_key] = now_t
+            else:
+                self.last_positive.pop(roi_key, None)
             canon_packet_detected[canon_key] = canon_packet_detected.get(canon_key, False) or is_detected
             canon_packet_conf[canon_key] = max(canon_packet_conf.get(canon_key, 0.0), confidence)
             
@@ -260,18 +277,38 @@ class GlobalState:
                 self.detection_times.pop(canon_key, None)
             self.roi_states[canon_key] = is_det
             self.confidences[canon_key] = canon_packet_conf.get(canon_key, 0.0)
+            if is_det:
+                self.last_positive[canon_key] = now_t
+            else:
+                self.last_positive.pop(canon_key, None)
     
+    def _hit_is_fresh(self, key: str, now: float) -> bool:
+        """True when this latched hit was confirmed within DETECTION_FRESH_S."""
+        seen = self.last_positive.get(key)
+        if seen is None:
+            return False
+        return (now - seen) <= DETECTION_FRESH_S
+
     def get_detected_holes(self) -> Set[str]:
-        """Get all currently detected hole IDs."""
-        return {k for k, v in self.roi_states.items() if v}
+        """Get hole IDs whose laser is on and was confirmed recently."""
+        now = time.time()
+        return {
+            k for k, v in self.roi_states.items()
+            if v and self._hit_is_fresh(k, now)
+        }
     
     def is_hole_detected(self, face: str, hole_id: str) -> bool:
         """Check if a specific hole is currently detected (exact or canonical match)."""
+        now = time.time()
         key = f"{face}_{hole_id}"
-        if self.roi_states.get(key, False):
+        if self.roi_states.get(key, False) and self._hit_is_fresh(key, now):
             return True
         canon_key = f"{face}_{_engine_hole_key(hole_id)}"
-        return self.roi_states.get(canon_key, False)
+        if canon_key == key:
+            return False
+        return bool(
+            self.roi_states.get(canon_key, False) and self._hit_is_fresh(canon_key, now)
+        )
     
     def get_detection_age_ms(self, face: str, hole_id: str) -> Optional[float]:
         """Get how long ago detection started (in ms)."""
@@ -975,6 +1012,7 @@ class LogicEngine:
         # Clear stale ROI detections from previous step so lingering detections cannot carry over
         self.global_state.roi_states.clear()
         self.global_state.detection_times.clear()
+        self.global_state.last_positive.clear()
 
         print(f"[LogicEngine] Guided step set to {step_index + 1}/{len(self._guided_sequence)}: "
               f"{step['input_face']}_{step['input_hole']} → rule {new_rule_id}")
@@ -1135,6 +1173,7 @@ class LogicEngine:
         tracker.reset()
         self.global_state.roi_states.clear()
         self.global_state.detection_times.clear()
+        self.global_state.last_positive.clear()
         print(f"[LogicEngine] Re-test requested for {self._active_rule_id} -> IDLE")
         return True
 
