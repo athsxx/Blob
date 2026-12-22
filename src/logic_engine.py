@@ -60,6 +60,48 @@ def rule_has_unavailable_output(rule: Dict, available_faces: Set[str]) -> bool:
     return False
 
 
+def _face_has_roi(roi_names_by_face: Dict[str, Set[str]], face: str, hole_id: str) -> bool:
+    names = roi_names_by_face.get(face) or set()
+    if hole_id in names:
+        return True
+    want = _engine_hole_key(hole_id)
+    if not want:
+        return False
+    return any(_engine_hole_key(name) == want for name in names)
+
+
+def rule_missing_mandatory_roi(
+    rule: Dict,
+    roi_names_by_face: Optional[Dict[str, Set[str]]],
+) -> bool:
+    """
+    True if a mandatory expected output has no ROI on any candidate face.
+
+    Cameras only report holes that have a saved ring. An auto step that requires
+    an uncalibrated exit can never camera-PASS and times out FAIL on a good part.
+    """
+    if not roi_names_by_face:
+        return False
+    for output in rule.get("expected_outputs", []):
+        if not output.get("mandatory", True):
+            continue
+        out_hole = str(output.get("hole_id", "") or "")
+        candidate_faces = parse_face_to_faces(str(output.get("face", "") or ""))
+        if not candidate_faces or not out_hole:
+            continue
+        if not any(_face_has_roi(roi_names_by_face, face, out_hole) for face in candidate_faces):
+            return True
+    return False
+
+
+def _guided_execution(rule: Dict, roi_names_by_face: Optional[Dict[str, Set[str]]] = None) -> str:
+    if str(rule.get("execution") or "").strip().lower() == "manual":
+        return "manual"
+    if rule_missing_mandatory_roi(rule, roi_names_by_face):
+        return "manual"
+    return "auto"
+
+
 def parse_face_to_faces(face: str) -> List[str]:
     """
     Parse a face specifier into a list of single-face letters.
@@ -786,7 +828,11 @@ class LogicEngine:
 
     # ── Guided Mode ─────────────────────────────────────────
 
-    def build_guided_sequence(self, available_faces: Optional[Set[str]] = None) -> List[Dict]:
+    def build_guided_sequence(
+        self,
+        available_faces: Optional[Set[str]] = None,
+        roi_names_by_face: Optional[Dict[str, Set[str]]] = None,
+    ) -> List[Dict]:
         """
         Build an ordered inspection sequence for the guided mode.
 
@@ -877,11 +923,7 @@ class LogicEngine:
                 'input_face': input_face,
                 'input_hole': input_hole,
                 'expected_outputs': expected_outputs,
-                'execution': (
-                    "manual"
-                    if str(rule.get("execution") or "").strip().lower() == "manual"
-                    else "auto"
-                ),
+                'execution': _guided_execution(rule, roi_names_by_face),
             })
 
         self._guided_sequence = steps
@@ -894,6 +936,7 @@ class LogicEngine:
         rule_id: str,
         available_faces: Optional[Set[str]] = None,
         step_num: int = 1,
+        roi_names_by_face: Optional[Dict[str, Set[str]]] = None,
     ) -> Optional[Dict]:
         """
         Build one guided step dict for manual/custom mode (same shape as build_guided_sequence).
@@ -935,11 +978,7 @@ class LogicEngine:
             "input_face": input_face,
             "input_hole": input_hole,
             "expected_outputs": expected_outputs,
-            "execution": (
-                "manual"
-                if str(rule.get("execution") or "").strip().lower() == "manual"
-                else "auto"
-            ),
+            "execution": _guided_execution(rule, roi_names_by_face),
         }
 
     def set_guided_step(self, step_index: int):

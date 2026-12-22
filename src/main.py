@@ -46,6 +46,7 @@ from config_loader import (
 from camera_worker import camera_worker_process
 from capture_profile import attach_hubs, interleave_by_hub, load_capture_profile
 from camera_indexer import resolve_camera_indices, check_port_map_exists, load_port_map
+from connectivity_rules_io import roi_names_by_face
 from dashboard import create_dashboard, HAS_PYQT6
 from logic_engine import LogicEngine, RuleState
 from step_advance import StepAdvanceController
@@ -359,9 +360,12 @@ def main():
     if not available_faces:
         available_faces = {"A", "B", "C", "D", "E", "F"}
     custom_rule_id = getattr(dashboard, "custom_rule_id", None) if dashboard else None
+    calibrated_rois = roi_names_by_face(os.path.abspath(args.config_dir), roi_subdir)
 
     if inspection_mode == "sequential":
-        guided_sequence = engine.build_guided_sequence(available_faces)
+        guided_sequence = engine.build_guided_sequence(
+            available_faces, roi_names_by_face=calibrated_rois
+        )
         engine.guided_mode = True
         if guided_sequence:
             engine.set_guided_step(0)
@@ -379,7 +383,12 @@ def main():
 
     elif inspection_mode == "custom":
         if custom_rule_id:
-            step = engine.build_single_guided_step(custom_rule_id, available_faces, step_num=1)
+            step = engine.build_single_guided_step(
+                custom_rule_id,
+                available_faces,
+                step_num=1,
+                roi_names_by_face=calibrated_rois,
+            )
             if step:
                 guided_sequence = [step]
                 engine.guided_mode = True
@@ -916,14 +925,21 @@ def main():
                     return
                 rebuilt = []
                 if inspection_mode == "sequential":
-                    rebuilt = engine.build_guided_sequence(available_faces)
+                    rebuilt = engine.build_guided_sequence(
+                        available_faces, roi_names_by_face=calibrated_rois
+                    )
                     engine.guided_mode = True
                     if rebuilt:
                         engine.set_guided_step(0)
                 elif inspection_mode == "custom":
                     rid = getattr(dashboard, "custom_rule_id", None)
                     if rid:
-                        step = engine.build_single_guided_step(rid, available_faces, step_num=1)
+                        step = engine.build_single_guided_step(
+                            rid,
+                            available_faces,
+                            step_num=1,
+                            roi_names_by_face=calibrated_rois,
+                        )
                         if step:
                             rebuilt = [step]
                             engine.guided_mode = True
