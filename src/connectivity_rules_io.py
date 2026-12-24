@@ -1544,6 +1544,27 @@ def carry_manual_checks(
     return kept
 
 
+def preserve_manuals_if_sheet_unmarked(
+    previous: Sequence[Dict[str, Any]],
+    incoming: Sequence[Dict[str, Any]],
+    parsed: Optional[SpreadsheetParse] = None,
+) -> List[Dict[str, Any]]:
+    """Keep saved manual holes when the sheet has no Manual marks.
+
+    A mapped Manual column with every cell blank used to mean every hole
+    was automatic. Reloading that sheet turned operator Pass/Fail holes
+    into 60-second camera steps.
+    """
+    incoming_list = list(incoming or [])
+    sheet_marks_manual = any(
+        normalize_execution(rule.get("execution")) == "manual" for rule in incoming_list
+    )
+    mapped = getattr(parsed, "mapped", None) or {}
+    if "execution" in mapped and sheet_marks_manual:
+        return incoming_list
+    return carry_manual_checks(previous, incoming_list)
+
+
 def rules_from_spreadsheet(
     path: str,
     apply_legacy_aliases: bool = True,

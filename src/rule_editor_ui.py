@@ -33,7 +33,7 @@ from connectivity_rules_io import (
     RulesDiff,
     apply_roi_alignment,
     canonical_hole_key,
-    carry_manual_checks,
+    preserve_manuals_if_sheet_unmarked,
     diff_rules,
     format_diff,
     hole_ids_for_face,
@@ -469,8 +469,7 @@ class RuleEditorDialog(QDialog):
                     "The selected spreadsheet contains no usable hole connection rows.",
                 )
                 return
-            if "execution" not in parsed.mapped:
-                rules = carry_manual_checks(self._old_rules, rules)
+            rules = preserve_manuals_if_sheet_unmarked(self._old_rules, rules, parsed)
             rules = preserve_rule_attributes(
                 self._old_rules,
                 rules,

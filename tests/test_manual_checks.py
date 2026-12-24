@@ -10,9 +10,11 @@ sys.path.insert(0, SRC)
 
 from connectivity_rules_io import (  # noqa: E402
     ConnectionRow,
+    SpreadsheetParse,
     carry_manual_checks,
     merge_connection_rows,
     normalize_execution,
+    preserve_manuals_if_sheet_unmarked,
     rules_from_spreadsheet,
     write_connections_workbook,
     inject_inspection_template,
@@ -81,6 +83,50 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(len(rules), 1)
         self.assertEqual(rules[0]["execution"], "manual")
         self.assertEqual(len(rules[0]["expected_outputs"]), 2)
+
+    def test_dalia_workbook_keeps_operator_manual_holes(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        path = os.path.join(root, "config", "DALIA", "dalia_manifold_inspection.xlsx")
+        loaded, parsed = rules_from_spreadsheet(path)
+        self.assertEqual(parsed.errors, [])
+        manuals = {
+            rule["rule_id"]
+            for rule in loaded
+            if rule.get("execution") == "manual"
+        }
+        self.assertEqual(
+            manuals,
+            {
+                "FACE_B_A13",
+                "FACE_B_A19",
+                "FACE_B_SEC. Z3-Z3 COUNTER",
+                "FACE_E_B11",
+            },
+        )
+
+    def test_blank_manual_column_keeps_saved_manual_holes(self):
+        previous = [
+            _rule("B", "A13", [("B", "A14")], "manual"),
+            _rule("A", "A1", [("F", "A2")], "auto"),
+        ]
+        incoming = [
+            _rule("B", "A13", [("B", "A14")], "auto"),
+            _rule("A", "A1", [("F", "A2")], "auto"),
+        ]
+        parsed = SpreadsheetParse(mapped={"execution": 0, "input_hole": 1})
+        kept = preserve_manuals_if_sheet_unmarked(previous, incoming, parsed)
+        by_hole = {rule["input"]["hole_id"]: rule["execution"] for rule in kept}
+        self.assertEqual(by_hole["A13"], "manual")
+        self.assertEqual(by_hole["A1"], "auto")
+
+        marked = [
+            _rule("B", "A13", [("B", "A14")], "auto"),
+            _rule("E", "B11", [("A", "A26")], "manual"),
+        ]
+        trusted = preserve_manuals_if_sheet_unmarked(previous, marked, parsed)
+        trusted_by_hole = {rule["input"]["hole_id"]: rule["execution"] for rule in trusted}
+        self.assertEqual(trusted_by_hole["A13"], "auto")
+        self.assertEqual(trusted_by_hole["B11"], "manual")
 
     def test_reload_keeps_manual_only_for_the_same_hole(self):
         previous = [
