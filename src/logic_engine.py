@@ -27,6 +27,11 @@ VALID_FACES = frozenset("ABCDEF")
 # Default sustained detection window (seconds)
 DEFAULT_STABLE_WINDOW_S = 2.0
 
+# Packets older than the guided dropout grace cannot prove the laser is still
+# present. A blocked UI (Override / Stop dialog) fills the bounded result queue
+# and drops newer frames, so a late replay of "laser on" must not finish a dwell.
+STALE_PACKET_MAX_AGE_S = 0.85
+
 
 def _engine_hole_key(value: Any) -> str:
     """
@@ -477,6 +482,9 @@ class LogicEngine:
         if not isinstance(camera_result, dict):
             return []
         self._last_packet_held = bool(camera_result.get("is_held_frame", False))
+        if self._packet_is_stale(camera_result):
+            self._note_stale_packet(camera_result)
+            return []
         self.global_state.update_from_detection(camera_result)
         if self._last_packet_held:
             return []
@@ -493,6 +501,39 @@ class LogicEngine:
 
         # ── REACTIVE MODE: evaluate all rules (legacy behaviour) ──
         return self._update_state_reactive(now)
+
+    def _packet_is_stale(self, camera_result: Dict[str, Any]) -> bool:
+        """True when a queued detection packet is older than the dropout grace."""
+        ts = camera_result.get("timestamp_epoch")
+        if ts is None:
+            return False
+        try:
+            age_s = time.time() - float(ts)
+        except (TypeError, ValueError):
+            return False
+        return age_s > STALE_PACKET_MAX_AGE_S
+
+    def _note_stale_packet(self, camera_result: Dict[str, Any]) -> None:
+        """Keep camera health, drop latched detections, and restart any open dwell.
+
+        Override and Stop confirmation dialogs block the Qt timer that drains
+        the result queue. Replaying delayed "laser on" packets after the dwell
+        clock has already run out would PASS a hole whose laser is gone.
+        """
+        face = camera_result.get("face", "X")
+        camera_id = camera_result.get("camera_id", f"CAM_{face}")
+        health = camera_result.get("health", {})
+        self.global_state.camera_health[camera_id] = health
+        if health.get("connected") is False:
+            prefix = f"{face}_"
+            for key in [rk for rk in self.global_state.roi_states if rk.startswith(prefix)]:
+                self.global_state.roi_states[key] = False
+                self.global_state.detection_times.pop(key, None)
+        if not self._running or self._paused:
+            return
+        for tracker in self._rule_trackers.values():
+            if tracker.state == RuleState.MONITORING:
+                tracker.reset()
 
     def _update_state_guided(self, now: float) -> List[RuleEvaluationResult]:
         """

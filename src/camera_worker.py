@@ -1513,8 +1513,17 @@ class CameraWorker:
             
             try:
                 self.result_queue.put_nowait(result)
-            except Exception as exc:
-                self.trace.maybe("result_drop", f"result queue drop: {exc!r}", first=3, every=50)
+            except Exception:
+                # Queue is full because the UI stopped draining (modal dialog).
+                # Drop the oldest packet so the newest detection is kept.
+                try:
+                    self.result_queue.get_nowait()
+                except Exception:
+                    pass
+                try:
+                    self.result_queue.put_nowait(result)
+                except Exception as exc:
+                    self.trace.maybe("result_drop", f"result queue drop: {exc!r}", first=3, every=50)
         
         # Cleanup
         if self.cap:
